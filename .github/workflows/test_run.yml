@@ -1,6 +1,12 @@
 name: Python package
 
-on: [ push , pull_request]
+on:
+  # tags are not listed, so pushing a release tag does not run the tests again
+  # on a commit that master or develop already ran them on. Other branches
+  # are tested through their pull request.
+  push:
+    branches: [master, develop]
+  pull_request:
 
 jobs:
   build:

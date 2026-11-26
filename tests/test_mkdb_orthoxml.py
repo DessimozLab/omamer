@@ -266,3 +266,23 @@ def test_ss_max_df_caps_3di_kmers_at_build(dataset, structure_db, tmp_path):
         np.testing.assert_array_equal(
             capped.root.Index.FamilyProbability[:], full.root.Index.FamilyProbability[:]
         )
+
+
+def test_batched_hog_appends_do_not_change_the_tables(dataset, tmp_path, monkeypatch):
+    """The HOG, family and HOG-id tables are the same whatever the size of
+    the append batches (here: one family per batch)."""
+    import omamer.database as database
+
+    _mkdb(tmp_path / "default.h5", dataset)
+    monkeypatch.setattr(database, "APPEND_BATCH_ROWS", 1)
+    _mkdb(tmp_path / "batch1.h5", dataset)
+    a, b = Database(str(tmp_path / "default.h5")), Database(str(tmp_path / "batch1.h5"))
+    try:
+        for node in ("_db_HOG", "_db_Family", "_db_HOGIDBuffer"):
+            assert np.array_equal(getattr(a, node)[:], getattr(b, node)[:]), node
+        ids = [b.get_hog_id(i) for i in range(len(b._db_HOG))]
+        assert ids == [a.get_hog_id(i) for i in range(len(a._db_HOG))]
+        assert all(i.startswith("HOG:") for i in ids)
+    finally:
+        a.close()
+        b.close()

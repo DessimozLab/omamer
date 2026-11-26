@@ -53,6 +53,9 @@ _SANITISE_TABLE = np.frombuffer(
 # many bytes (one HDF5 read per block instead of one per protein)
 READ_BLOCK_BYTES = 1 << 28
 
+# rows of the HOG table appended at once
+APPEND_BATCH_ROWS = 1000000
+
 
 @numba.njit(nogil=True)
 def _kept_3di_length(src):
@@ -507,6 +510,25 @@ class Database(object):
             "/", "HOGIDBuffer", tables.StringAtom(1), (0,), filters=self._compr
         )
 
+        # the rows are appended in batches, as for the protein table: one
+        # append per HOG takes minutes for LUCA
+        fam_rows = []
+        hog_rows = []
+        hog_ids = []
+        hog_id_off = 0
+
+        def append_rows():
+            if fam_rows:
+                fam_tab.append(fam_rows)
+                fam_rows.clear()
+            if hog_rows:
+                hog_tab.append(hog_rows)
+                hog_id_buff.append(
+                    np.frombuffer(b"".join(hog_ids), dtype=tables.StringAtom(1))
+                )
+                hog_rows.clear()
+                hog_ids.clear()
+
         for fam_id, hogs in sorted(fam2hogs.items(), key=lambda x: int(x[0])):
             ### hogs
             # sort by level
@@ -545,17 +567,15 @@ class Database(object):
             child_prots.extend(tmp_child_prots)
 
             # store family information
-            fam_tab.append(
-                [
-                    (
-                        fam_id,
-                        hog2taxoff[hogs[0]],
-                        hog_off,
-                        hog_num,
-                        level_offsets_off,
-                        hog_level_offsets_num,
-                    ),
-                ]
+            fam_rows.append(
+                (
+                    fam_id,
+                    hog2taxoff[hogs[0]],
+                    hog_off,
+                    hog_num,
+                    level_offsets_off,
+                    hog_level_offsets_num,
+                )
             )
 
             # store sub-family information
@@ -567,7 +587,7 @@ class Database(object):
 
                 # write record
                 r = (
-                    len(hog_id_buff),
+                    hog_id_off,
                     len(oma_hog_id),
                     fam_off,
                     hog_taxoff,
@@ -583,15 +603,9 @@ class Database(object):
                     oma_hog_completeness,
                     0,
                 )
-                hog_tab.append(
-                    [
-                        r,
-                    ]
-                )
-
-                hog_id_buff.append(
-                    np.frombuffer(oma_hog_id, dtype=tables.StringAtom(1))
-                )
+                hog_rows.append(r)
+                hog_ids.append(oma_hog_id)
+                hog_id_off += len(oma_hog_id)
 
                 # store hog2hogoff
                 hog2hogoff[hogs[i]] = hog_off + i
@@ -599,6 +613,10 @@ class Database(object):
             fam_off += 1
             level_offsets_off += hog_level_offsets_num
             hog_off += hog_num
+            if len(hog_rows) >= APPEND_BATCH_ROWS:
+                append_rows()
+
+        append_rows()
 
         # flush the family and HOG tables and then reset autoindex
         fam_tab.flush()

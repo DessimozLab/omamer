@@ -190,6 +190,7 @@ def search(args):
         from .merge_search import (
             SEARCH_HYBRID,
             SEARCH_MODES,
+            SEARCH_STRUCTURE,
             SEARCH_SUM,
             MergeSearch,
             resolve_search_mode,
@@ -298,6 +299,7 @@ def search(args):
                 seq_kmer_df_exponent=args.seq_kmer_df_exponent,
                 ss_kmer_df_exponent=args.ss_kmer_df_exponent,
                 seq_kmer_df_reference=args.seq_kmer_df_reference,
+                seq_mask=args.seq_mask,
                 ss_kmer_df_reference=args.ss_kmer_df_reference,
             )
             t_search1 = time()
@@ -328,6 +330,8 @@ def search(args):
                         ),
                         file=args.out,
                     )
+                    if mode != SEARCH_STRUCTURE:
+                        print("!seq-mask: {}".format(args.seq_mask), file=args.out)
                     if mode in (SEARCH_SUM, SEARCH_HYBRID):
                         print("!ss-weight: {:g}".format(args.ss_weight), file=args.out)
                         print(

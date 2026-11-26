@@ -39,6 +39,7 @@ requirements = [
     "numpy>=1.26",
     "pandas>2.0.0,<3",
     "property_manager",
+    "pytantan",
     "scipy",
     "tables>=3.10.1",  # first release supporting numpy 2
     "tqdm",

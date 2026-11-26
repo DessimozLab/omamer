@@ -312,6 +312,16 @@ def main():
             "the index's k-mers.".format(modality),
         )
     search_parser.add_argument(
+        "--seq_mask",
+        choices=("tantan+seg", "tantan", "seg", "none"),  # query_mask.SEQ_MASKS
+        default="tantan+seg",
+        help="Masking of the query sequences before their k-mers are counted: "
+        "'tantan' masks tandem repeats (tantan, protein defaults), 'seg' "
+        "masks every 12-residue window with Shannon entropy <= 2.2 bits, "
+        "'tantan+seg' applies both, in this order. Masked residues are "
+        "skipped like X. 3Di queries are not masked.",
+    )
+    search_parser.add_argument(
         "-fo",
         "--family_only",
         action="store_true",

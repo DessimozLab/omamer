@@ -35,6 +35,7 @@ import pandas as pd
 from ._utils import LOG
 from .alphabets import get_transform
 from .kmer_mask import low_complexity_mask, stored_min_distinct
+from .query_mask import QueryMasker
 from .sequence_buffer import SequenceBuffer
 from .hierarchy import (
     get_root_leaf_offsets,
@@ -1323,6 +1324,8 @@ class MergeSearch(object):
         # (exponent, reference) of the df correction in use
         self._df_reference = {}
         self.kmer_df_correction = {}
+        # the masker of the query sequences, built on first use
+        self._query_masker = None
 
         self.include_extant_genes = include_extant_genes
 
@@ -1473,6 +1476,7 @@ class MergeSearch(object):
         ss_kmer_df_exponent=0.0,
         seq_kmer_df_reference=None,
         ss_kmer_df_reference=None,
+        seq_mask="tantan+seg",
     ):
         """
         seqs, struct_seqs: the sequences and the 3Di sequences of the queries
@@ -1491,6 +1495,9 @@ class MergeSearch(object):
         describe (see `query_probability_scale`); 0: off.
         seq_kmer_df_reference, ss_kmer_df_reference: m0 (None: the
         posting-weighted mean df of the index, `kmer_df_reference`).
+        seq_mask: masking of the query sequences before the k-mers are
+        extracted, one of `SEQ_MASKS` (see `query_mask`); 3Di queries are
+        not masked.
         """
         t0 = time()
         if not 0.0 < alpha <= 1.0:
@@ -1513,6 +1520,10 @@ class MergeSearch(object):
             if reference is not None and not reference > 0.0:
                 raise ValueError("kmer_df_reference must be positive")
 
+        if len(seqs) > 0 and seq_mask != "none":
+            if self._query_masker is None or self._query_masker.method != seq_mask:
+                self._query_masker = QueryMasker(seq_mask)
+            seqs = self._query_masker.mask_all(seqs)
         sbuff = SequenceBuffer(seqs=seqs, ids=ids)
         ssbuff = SequenceBuffer(seqs=struct_seqs, ids=ids)
         if len(struct_seqs) > 0 and not self.has_structure:

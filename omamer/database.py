@@ -26,6 +26,7 @@ from collections import defaultdict
 from itertools import repeat
 from packaging.version import parse as parse_version
 from tqdm.auto import tqdm
+import numba
 import numpy as np
 import os
 import tables
@@ -42,6 +43,116 @@ from ._utils import LOG, is_progress_disabled, compute_file_md5, auto_open
 
 # sanitises the 3Di sequences as the protein sequences, built once
 _sanitise_3di = Alphabet(n=21).sanitise_seq
+# the same as a byte table: upper-case, then the sanitiser's translation
+_SANITISE_TABLE = np.frombuffer(
+    bytes(range(256)).upper().translate(Alphabet(n=21).sanitize_translate),
+    dtype=np.uint8,
+)
+
+# the 3Di records are read from the OMA structure file in blocks of about this
+# many bytes (one HDF5 read per block instead of one per protein)
+READ_BLOCK_BYTES = 1 << 28
+
+
+@numba.njit(nogil=True)
+def _kept_3di_length(src):
+    """
+    Number of the bytes of a raw 3Di record kept by
+    `_normalise_structure_sequence`: the ASCII bytes (others are dropped),
+    without the trailing NULs and then one trailing space.
+    """
+    n = 0
+    for b in src:
+        if b < 128:
+            n += 1
+    # trailing NULs, then one trailing space, of the ASCII bytes
+    i = len(src) - 1
+    while i >= 0 and (src[i] >= 128 or src[i] == 0):
+        if src[i] == 0:
+            n -= 1
+        i -= 1
+    while i >= 0 and src[i] >= 128:
+        i -= 1
+    if i >= 0 and src[i] == 32:
+        n -= 1
+    return n
+
+
+@numba.njit(parallel=True, nogil=True)
+def _normalise_3di_block(block, rel_off, lens, table):
+    """
+    The records block[rel_off[r] : rel_off[r] + lens[r]] normalised as
+    `_normalise_structure_sequence` does (sanitised, with the space
+    delimiter), concatenated; and the start of each record in the output.
+    """
+    nrec = len(rel_off)
+    out_len = np.empty(nrec, dtype=np.int64)
+    for r in numba.prange(nrec):
+        out_len[r] = _kept_3di_length(block[rel_off[r] : rel_off[r] + lens[r]]) + 1
+    out_start = np.zeros(nrec + 1, dtype=np.int64)
+    out_start[1:] = np.cumsum(out_len)
+    out = np.empty(out_start[-1], dtype=np.uint8)
+    for r in numba.prange(nrec):
+        src = block[rel_off[r] : rel_off[r] + lens[r]]
+        o = out_start[r]
+        keep = out_len[r] - 1
+        k = 0
+        for b in src:
+            if k == keep:
+                break
+            if b < 128:
+                out[o + k] = table[b]
+                k += 1
+        out[o + keep] = 32
+    return out, out_start
+
+
+@numba.njit(parallel=True, nogil=True)
+def _gather_records(src, src_start, src_len, dst_start, dst):
+    for r in numba.prange(len(src_start)):
+        dst[dst_start[r] : dst_start[r] + src_len[r]] = src[
+            src_start[r] : src_start[r] + src_len[r]
+        ]
+
+
+def read_3di_records(ss_buffer, offsets, lengths):
+    """
+    3Di buffer of the records ss_buffer[offsets[i] : offsets[i] + lengths[i]],
+    in this order, each normalised as `_normalise_structure_sequence`. The
+    records are read in blocks of about READ_BLOCK_BYTES, in the order of
+    their offsets.
+    """
+    offsets = np.asarray(offsets, dtype=np.int64)
+    lengths = np.asarray(lengths, dtype=np.int64)
+    if len(offsets) == 0:
+        return np.zeros(0, dtype="S1")
+    order = np.argsort(offsets, kind="stable")
+    so, sl = offsets[order], lengths[order]
+    parts, part_starts = [], []
+    i = 0
+    total = 0
+    while i < len(so):
+        j = max(i + 1, int(np.searchsorted(so, so[i] + READ_BLOCK_BYTES, "left")))
+        lo, hi = so[i], int((so[i:j] + sl[i:j]).max())
+        block = np.asarray(ss_buffer[lo:hi]).view(np.uint8)
+        out, out_start = _normalise_3di_block(block, so[i:j] - lo, sl[i:j], _SANITISE_TABLE)
+        parts.append(out)
+        part_starts.append(out_start[:-1] + total)
+        total += len(out)
+        i = j
+    sorted_out = np.concatenate(parts)
+    sorted_start = np.concatenate(part_starts)
+    sorted_len = np.diff(np.append(sorted_start, total))
+    # back to the requested order
+    src_start = np.empty_like(sorted_start)
+    src_len = np.empty_like(sorted_len)
+    src_start[order] = sorted_start
+    src_len[order] = sorted_len
+    dst_start = np.zeros(len(src_len), dtype=np.int64)
+    dst_start[1:] = np.cumsum(src_len)[:-1]
+    dst = np.empty(total, dtype=np.uint8)
+    _gather_records(sorted_out, src_start, src_len, dst_start, dst)
+    return dst.view("S1")
 
 
 class Database(object):
@@ -1766,16 +1877,7 @@ class DatabaseFromOMABrowser(DatabaseFromOMA):
                 )
             )
 
-        ss_buffs = []
-        for i in tqdm(
-            pos,
-            disable=is_progress_disabled(),
-            mininterval=1,
-            desc="Parsing 3Di sequences",
-        ):
-            seq = ss_buffer[offsets[i] : offsets[i] + lengths[i]]
-            ss_buffs.append(self._normalise_structure_sequence(seq))
-        return np.concatenate(ss_buffs)
+        return read_3di_records(ss_buffer, offsets[pos], lengths[pos])
 
     def add_taxid_col(self, h5file):
         """

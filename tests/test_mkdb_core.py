@@ -652,3 +652,25 @@ def test_load_3di_sequences_in_protein_order(tmp_path):
     with _structure_file(tmp_path / "dup.h5", [(1, "AA"), (1, "CC")]) as h5:
         with pytest.raises(ValueError, match="multiple 3Di index rows for EntryNr=1"):
             db.load_3di_sequences(h5, [1])
+
+
+@pytest.mark.parametrize("block_bytes", [7, 64, 1 << 20])
+def test_read_3di_records_matches_per_record_normalisation(monkeypatch, block_bytes):
+    """The block reader gives the same buffer as normalising every record on
+    its own, for any block size and request order."""
+    import omamer.database as database
+
+    rng = np.random.default_rng(0)
+    alphabet = np.frombuffer(b"ACDEFGHIKLMNPQRSTVWYacdxz \x00\x80\xff", dtype=np.uint8)
+    records = [rng.choice(alphabet, rng.integers(0, 12)) for _ in range(200)]
+    records += [np.frombuffer(b"DE \x00\x00", dtype=np.uint8), np.frombuffer(b"DE \x80", dtype=np.uint8),
+                np.frombuffer(b"  ", dtype=np.uint8), np.frombuffer(b"\x00", dtype=np.uint8)]
+    buff = np.concatenate(records)
+    offsets = np.cumsum([0] + [len(r) for r in records[:-1]])
+    lengths = np.array([len(r) for r in records])
+    req = rng.permutation(len(records))[:150]
+    monkeypatch.setattr(database, "READ_BLOCK_BYTES", block_bytes)
+    got = database.read_3di_records(buff, offsets[req], lengths[req])
+    expected = np.concatenate([DatabaseFromOMA._normalise_structure_sequence(records[i]) for i in req])
+    assert got.dtype == np.dtype("S1")
+    assert got.tobytes() == expected.tobytes()

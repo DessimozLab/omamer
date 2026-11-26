@@ -52,6 +52,10 @@ _SANITISE_TABLE = np.frombuffer(
 # the 3Di records are read from the OMA structure file in blocks of about this
 # many bytes (one HDF5 read per block instead of one per protein)
 READ_BLOCK_BYTES = 1 << 28
+# a block also ends where the next selected record starts more than this many
+# bytes after the end of the previous one (the unselected records in between
+# are not read)
+READ_GAP_BYTES = 1 << 20
 
 # rows of the HOG table appended at once
 APPEND_BATCH_ROWS = 1000000
@@ -132,10 +136,15 @@ def read_3di_records(ss_buffer, offsets, lengths):
     order = np.argsort(offsets, kind="stable")
     so, sl = offsets[order], lengths[order]
     parts, part_starts = [], []
+    # positions after which the gap to the next record is too large to read
+    gap_ends = np.flatnonzero(so[1:] - (so[:-1] + sl[:-1]) > READ_GAP_BYTES) + 1
     i = 0
     total = 0
     while i < len(so):
         j = max(i + 1, int(np.searchsorted(so, so[i] + READ_BLOCK_BYTES, "left")))
+        g = np.searchsorted(gap_ends, i, "right")
+        if g < len(gap_ends):
+            j = min(j, int(gap_ends[g]))
         lo, hi = so[i], int((so[i:j] + sl[i:j]).max())
         block = np.asarray(ss_buffer[lo:hi]).view(np.uint8)
         out, out_start = _normalise_3di_block(block, so[i:j] - lo, sl[i:j], _SANITISE_TABLE)

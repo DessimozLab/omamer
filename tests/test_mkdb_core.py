@@ -655,7 +655,8 @@ def test_load_3di_sequences_in_protein_order(tmp_path):
 
 
 @pytest.mark.parametrize("block_bytes", [7, 64, 1 << 20])
-def test_read_3di_records_matches_per_record_normalisation(monkeypatch, block_bytes):
+@pytest.mark.parametrize("gap_bytes", [0, 3, 1 << 20])
+def test_read_3di_records_matches_per_record_normalisation(monkeypatch, block_bytes, gap_bytes):
     """The block reader gives the same buffer as normalising every record on
     its own, for any block size and request order."""
     import omamer.database as database
@@ -670,6 +671,7 @@ def test_read_3di_records_matches_per_record_normalisation(monkeypatch, block_by
     lengths = np.array([len(r) for r in records])
     req = rng.permutation(len(records))[:150]
     monkeypatch.setattr(database, "READ_BLOCK_BYTES", block_bytes)
+    monkeypatch.setattr(database, "READ_GAP_BYTES", gap_bytes)
     got = database.read_3di_records(buff, offsets[req], lengths[req])
     expected = np.concatenate([DatabaseFromOMA._normalise_structure_sequence(records[i]) for i in req])
     assert got.dtype == np.dtype("S1")

@@ -31,6 +31,177 @@ from .hierarchy import get_lca_off, get_leaves
 from .merge_search import cumulate_counts_1fam
 
 
+# numba kernels of the k-mer table build, at module level so that they are
+# compiled once and cached (NUMBA_CACHE_DIR), not at every build
+@numba.njit(parallel=True, nogil=True, cache=True)
+def _compute_mask_and_filter(
+    sa, sa_mask, sa_filter, k, n, prot2spoff, prot2hogoff, sp_filter
+):
+    """
+    1. compute a mapper between suffixes and HOGs
+    2. simultaneously, compute suffix filter for species and suffixes < k
+    """
+    for i in numba.prange(n):
+        # leverages the sorted protein delimiters at the beggining of the sa to get the suffix offsets by protein
+        s = (sa[i - 1] if i > 0 else -1) + 1
+        e = sa[i] + 1
+        sa_mask[s:e] = prot2hogoff[i]
+        if sp_filter[prot2spoff[i]]:
+            sa_filter[s:e] = True
+        else:
+            sa_filter[(e - k) : e] = True
+
+
+@numba.njit(cache=True)
+def _same_kmer(seq_buff, sa, kmer, jj, k):
+    kmer_jj = seq_buff[sa[jj] : (sa[jj] + k)].view(np.uint8)
+    return np.all(np.equal(kmer, kmer_jj))
+
+
+@numba.njit(cache=True)
+def _compute_many_lca_hogs(hog_offsets, fam_offsets, hog_parents):
+    """
+    compute lca hogs for a list of hogs and their families
+    """
+    # as many lca hogs as unique families
+    lca_hogs = np.zeros((np.unique(fam_offsets).size,), dtype=np.int32)
+
+    # keep track of family, the corresponding hogs and the lca hog offset
+    curr_fam = fam_offsets[0]
+    curr_hogs = list(
+        hog_offsets[0:1]
+    )  # set the type of items in list to integers
+    lca_off = 0
+
+    for i in range(1, len(hog_offsets)):
+        fam = fam_offsets[i]
+        # wait to have all hogs of the family between computing the lca hog
+        if fam == curr_fam:
+            curr_hogs.append(hog_offsets[i])
+        else:
+            lca_hogs[lca_off] = get_lca_off(curr_hogs, hog_parents)
+            curr_hogs = list(hog_offsets[i : i + 1])
+            curr_fam = fam
+            lca_off += 1
+
+    # last family
+    lca_hogs[lca_off] = get_lca_off(curr_hogs, hog_parents)
+    return lca_hogs
+
+
+@numba.njit(cache=True)
+def _compute_kmer_table(
+    sa,
+    seq_buff,
+    translated,
+    sa_mask,
+    hog_fams,
+    hog_parents,
+    table_idx,
+    table_buff,
+    hog_kmer_counts,
+    k,
+    DIGITS_AA,
+    DIGITS_AA_LOOKUP,
+    max_df,
+):
+    ii = 0  # pointer to sa offset of kk
+    kk = 0  # pointer to k-mer (offset in table_idx)
+    ii_table_buff = 0  # pointer to offset in table_buff (~rows of k-mer table)
+    trans = get_transform(k, DIGITS_AA)
+    while ii < len(sa):
+        ## compute the new k-mer (kk1)
+        kmer = seq_buff[sa[ii] : (sa[ii] + k)].view(np.uint8)
+        kk1 = 0
+        for i in range(k):
+            kk1 += int(DIGITS_AA_LOOKUP[kmer[i]] * trans[i])
+
+        ## find offset of new k-mer in sa (jj)
+        # the suffix array is sorted by the translated sequences, so
+        # the suffixes of the k-mer are compared in translated form
+        translated_kmer = translated[sa[ii] : (sa[ii] + k)].view(np.uint8)
+        # first in windows of 50s
+        # THIS MAY NEED TO BE INCREASED OVER TIME AND IS OPTIMISED FOR THE LUCA DB
+        jj = min(ii + 50, len(sa))
+        while (jj < len(sa)) and _same_kmer(translated, sa, translated_kmer, jj, k):
+            jj = min(jj + 50, len(sa))
+
+        # then, refine with binary search
+        lo = max(ii, (jj - 50) + 1)
+        hi = jj
+        while lo < hi:
+            m = int(np.floor((lo + hi) / 2))
+            if _same_kmer(translated, sa, translated_kmer, m, k):
+                lo = m + 1
+            else:
+                hi = m
+        jj = lo
+
+        ## compute LCA HOGs containing current k-mer (kk)
+        # get the hog offsets for each suffix containing kk
+        hog_offsets = np.unique(sa_mask[ii:jj])
+
+        # get the corresponding fam offsets
+        fam_offsets = hog_fams[hog_offsets]
+
+        # compute the LCA hog offsets
+        lca_hog_offsets = _compute_many_lca_hogs(
+            hog_offsets, fam_offsets, hog_parents
+        )
+
+        ## store kmer counts of fams and lca hogs, without the
+        ## k-mers above the document-frequency cap
+        nr_lca_hog_offsets = len(lca_hog_offsets)
+        if max_df == 0 or nr_lca_hog_offsets <= max_df:
+            hog_kmer_counts[lca_hog_offsets] = hog_kmer_counts[lca_hog_offsets] + 1
+
+        ## store LCA HOGs in table buffer
+        table_buff[
+            ii_table_buff : ii_table_buff + nr_lca_hog_offsets
+        ] = lca_hog_offsets
+
+        ## store buffer offset in table index at offset corresponding to k-mer integer encoding
+        table_idx[kk : kk1 + 1] = ii_table_buff
+
+        ## find buffer offset of new k-mer in table index
+        ii_table_buff += nr_lca_hog_offsets
+        ii = jj
+        kk = kk1 + 1
+
+    # fill until the end
+    table_idx[kk:] = ii_table_buff
+    return ii_table_buff
+
+
+@numba.njit(cache=True)
+def count_family_occurrence(tab, idx, h2f, max_df):
+    c = np.zeros(h2f.max() + 1, dtype=np.int64)
+    n = 0
+    for i in range(len(idx) - 1):
+        df = np.int64(idx[i + 1]) - np.int64(idx[i])
+        if max_df != 0 and df > max_df:
+            continue
+        hogs = tab[idx[i] : idx[i + 1]]
+        c[h2f[hogs]] += df
+        n += df
+    return c, n
+
+
+@numba.njit(parallel=True, nogil=True, cache=True)
+def cumulate_counts_nfams(
+    hog_counts, fam_level_off, fam_level_num, level_arr, hog2parent
+):
+    hog_cum_counts = hog_counts.copy()
+
+    for i in numba.prange(len(fam_level_off)):
+        s = fam_level_off[i]
+        e = np.int32(s + fam_level_num[i] + 2)
+        fam_level_offsets = level_arr[s:e]
+        cumulate_counts_1fam(hog_cum_counts, fam_level_offsets, hog2parent)
+
+    return hog_cum_counts
+
+
 class Index(object):
     def __init__(
         self,
@@ -153,174 +324,11 @@ class Index(object):
             translated = self.alphabet.translate(seq_buff)
         max_df = self.kmer_max_df if modality == "seq" else self.ss_kmer_max_df
 
-        @numba.njit(parallel=True, nogil=True)
-        def _compute_mask_and_filter(
-            sa, sa_mask, sa_filter, k, n, prot2spoff, prot2hogoff, sp_filter
-        ):
-            """
-            1. compute a mapper between suffixes and HOGs
-            2. simultaneously, compute suffix filter for species and suffixes < k
-            """
-            for i in numba.prange(n):
-                # leverages the sorted protein delimiters at the beggining of the sa to get the suffix offsets by protein
-                s = (sa[i - 1] if i > 0 else -1) + 1
-                e = sa[i] + 1
-                sa_mask[s:e] = prot2hogoff[i]
-                if sp_filter[prot2spoff[i]]:
-                    sa_filter[s:e] = True
-                else:
-                    sa_filter[(e - k) : e] = True
-
-        @numba.njit
-        def _same_kmer(seq_buff, sa, kmer, jj, k):
-            kmer_jj = seq_buff[sa[jj] : (sa[jj] + k)].view(np.uint8)
-            return np.all(np.equal(kmer, kmer_jj))
-
-        @numba.njit
-        def _compute_many_lca_hogs(hog_offsets, fam_offsets, hog_parents):
-            """
-            compute lca hogs for a list of hogs and their families
-            """
-            # as many lca hogs as unique families
-            lca_hogs = np.zeros((np.unique(fam_offsets).size,), dtype=np.int32)
-
-            # keep track of family, the corresponding hogs and the lca hog offset
-            curr_fam = fam_offsets[0]
-            curr_hogs = list(
-                hog_offsets[0:1]
-            )  # set the type of items in list to integers
-            lca_off = 0
-
-            for i in range(1, len(hog_offsets)):
-                fam = fam_offsets[i]
-                # wait to have all hogs of the family between computing the lca hog
-                if fam == curr_fam:
-                    curr_hogs.append(hog_offsets[i])
-                else:
-                    lca_hogs[lca_off] = get_lca_off(curr_hogs, hog_parents)
-                    curr_hogs = list(hog_offsets[i : i + 1])
-                    curr_fam = fam
-                    lca_off += 1
-
-            # last family
-            lca_hogs[lca_off] = get_lca_off(curr_hogs, hog_parents)
-            return lca_hogs
-
-        @numba.njit
-        def _compute_kmer_table(
-            sa,
-            seq_buff,
-            translated,
-            sa_mask,
-            hog_fams,
-            hog_parents,
-            table_idx,
-            table_buff,
-            hog_kmer_counts,
-            k,
-            DIGITS_AA,
-            DIGITS_AA_LOOKUP,
-            max_df,
-        ):
-            ii = 0  # pointer to sa offset of kk
-            kk = 0  # pointer to k-mer (offset in table_idx)
-            ii_table_buff = 0  # pointer to offset in table_buff (~rows of k-mer table)
-            trans = get_transform(k, DIGITS_AA)
-            while ii < len(sa):
-                ## compute the new k-mer (kk1)
-                kmer = seq_buff[sa[ii] : (sa[ii] + k)].view(np.uint8)
-                kk1 = 0
-                for i in range(k):
-                    kk1 += int(DIGITS_AA_LOOKUP[kmer[i]] * trans[i])
-
-                ## find offset of new k-mer in sa (jj)
-                # the suffix array is sorted by the translated sequences, so
-                # the suffixes of the k-mer are compared in translated form
-                translated_kmer = translated[sa[ii] : (sa[ii] + k)].view(np.uint8)
-                # first in windows of 50s
-                # THIS MAY NEED TO BE INCREASED OVER TIME AND IS OPTIMISED FOR THE LUCA DB
-                jj = min(ii + 50, len(sa))
-                while (jj < len(sa)) and _same_kmer(translated, sa, translated_kmer, jj, k):
-                    jj = min(jj + 50, len(sa))
-
-                # then, refine with binary search
-                lo = max(ii, (jj - 50) + 1)
-                hi = jj
-                while lo < hi:
-                    m = int(np.floor((lo + hi) / 2))
-                    if _same_kmer(translated, sa, translated_kmer, m, k):
-                        lo = m + 1
-                    else:
-                        hi = m
-                jj = lo
-
-                ## compute LCA HOGs containing current k-mer (kk)
-                # get the hog offsets for each suffix containing kk
-                hog_offsets = np.unique(sa_mask[ii:jj])
-
-                # get the corresponding fam offsets
-                fam_offsets = hog_fams[hog_offsets]
-
-                # compute the LCA hog offsets
-                lca_hog_offsets = _compute_many_lca_hogs(
-                    hog_offsets, fam_offsets, hog_parents
-                )
-
-                ## store kmer counts of fams and lca hogs, without the
-                ## k-mers above the document-frequency cap
-                nr_lca_hog_offsets = len(lca_hog_offsets)
-                if max_df == 0 or nr_lca_hog_offsets <= max_df:
-                    hog_kmer_counts[lca_hog_offsets] = hog_kmer_counts[lca_hog_offsets] + 1
-
-                ## store LCA HOGs in table buffer
-                table_buff[
-                    ii_table_buff : ii_table_buff + nr_lca_hog_offsets
-                ] = lca_hog_offsets
-
-                ## store buffer offset in table index at offset corresponding to k-mer integer encoding
-                table_idx[kk : kk1 + 1] = ii_table_buff
-
-                ## find buffer offset of new k-mer in table index
-                ii_table_buff += nr_lca_hog_offsets
-                ii = jj
-                kk = kk1 + 1
-
-            # fill until the end
-            table_idx[kk:] = ii_table_buff
-            return ii_table_buff
-
         def estimate_family_prob(tab, idx, h2f, max_df):
-            @numba.njit
-            def count_family_occurrence(tab, idx, h2f, max_df):
-                c = np.zeros(h2f.max() + 1, dtype=np.int64)
-                n = 0
-                for i in range(len(idx) - 1):
-                    df = np.int64(idx[i + 1]) - np.int64(idx[i])
-                    if max_df != 0 and df > max_df:
-                        continue
-                    hogs = tab[idx[i] : idx[i + 1]]
-                    c[h2f[hogs]] += df
-                    n += df
-                return c, n
-
             fam_occ, n = count_family_occurrence(tab, idx, h2f, max_df)
             return fam_occ / n
 
         def estimate_hog_prob(hog_counts, fam_tab, level_arr, hog2parent):
-            @numba.njit(parallel=True, nogil=True)
-            def cumulate_counts_nfams(
-                hog_counts, fam_level_off, fam_level_num, level_arr, hog2parent
-            ):
-                hog_cum_counts = hog_counts.copy()
-
-                for i in numba.prange(len(fam_level_off)):
-                    s = fam_level_off[i]
-                    e = np.int32(s + fam_level_num[i] + 2)
-                    fam_level_offsets = level_arr[s:e]
-                    cumulate_counts_1fam(hog_cum_counts, fam_level_offsets, hog2parent)
-
-                return hog_cum_counts
-
             hog_occ = cumulate_counts_nfams(
                 hog_counts,
                 fam_tab.col("LevelOff"),

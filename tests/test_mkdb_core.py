@@ -674,3 +674,20 @@ def test_read_3di_records_matches_per_record_normalisation(monkeypatch, block_by
     expected = np.concatenate([DatabaseFromOMA._normalise_structure_sequence(records[i]) for i in req])
     assert got.dtype == np.dtype("S1")
     assert got.tobytes() == expected.tobytes()
+
+
+def test_mkdb_kernels_are_cached():
+    """The numba kernels of mkdb are compiled once and cached on disk, not at
+    every build (kernels defined inside a method cannot be cached)."""
+    import omamer.database as database
+    import omamer.hierarchy as hierarchy
+    import omamer.index as index
+
+    kernels = [
+        index._compute_mask_and_filter, index._same_kmer, index._compute_many_lca_hogs,
+        index._compute_kmer_table, index.count_family_occurrence, index.cumulate_counts_nfams,
+        hierarchy.get_lca_off, hierarchy.get_root_leaf_offsets,
+        database._kept_3di_length, database._normalise_3di_block, database._gather_records,
+    ]
+    for f in kernels:
+        assert type(f._cache).__name__ != "NullCache", f.__name__

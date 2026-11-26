@@ -605,7 +605,7 @@ def count_family_hogs(kmers, index, hog_s, hog_e):
 
 
 ## functions to cumulate HOG k-mer counts
-@numba.njit
+@numba.njit(cache=True)
 def cumulate_counts_1fam(hog_cum_counts, fam_level_offsets, hog2parent):
     current_best_child_count = np.zeros(hog_cum_counts.shape, dtype=np.uint32)
 

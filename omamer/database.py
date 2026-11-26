@@ -57,7 +57,7 @@ READ_BLOCK_BYTES = 1 << 28
 APPEND_BATCH_ROWS = 1000000
 
 
-@numba.njit(nogil=True)
+@numba.njit(nogil=True, cache=True)
 def _kept_3di_length(src):
     """
     Number of the bytes of a raw 3Di record kept by
@@ -81,7 +81,7 @@ def _kept_3di_length(src):
     return n
 
 
-@numba.njit(parallel=True, nogil=True)
+@numba.njit(parallel=True, nogil=True, cache=True)
 def _normalise_3di_block(block, rel_off, lens, table):
     """
     The records block[rel_off[r] : rel_off[r] + lens[r]] normalised as
@@ -110,7 +110,7 @@ def _normalise_3di_block(block, rel_off, lens, table):
     return out, out_start
 
 
-@numba.njit(parallel=True, nogil=True)
+@numba.njit(parallel=True, nogil=True, cache=True)
 def _gather_records(src, src_start, src_len, dst_start, dst):
     for r in numba.prange(len(src_start)):
         dst[dst_start[r] : dst_start[r] + src_len[r]] = src[

@@ -26,7 +26,7 @@ import numpy as np
 
 
 ## Generic functions for hierarchical tables (hog_tab and tax_tab)
-@numba.njit
+@numba.njit(cache=True)
 def get_root_leaf_offsets(off, parent_arr):
     """
     Leverages parent pointers to gather parents until root.
@@ -41,7 +41,7 @@ def get_root_leaf_offsets(off, parent_arr):
     return np.array(leaf_root[::-1], dtype=np.uint32)
 
 
-@numba.njit
+@numba.njit(cache=True)
 def get_lca_off(offsets, parent_arr):
     """
     Compute the last common ancestor (LCA) of an offset list.
@@ -81,7 +81,7 @@ def get_lca_off(offsets, parent_arr):
             return np.uint32(matT[i - 1][0])
 
 
-@numba.njit
+@numba.njit(cache=True)
 def get_children(off, tab, c_buff):
     ent = tab[off]
     c_off = ent["ChildrenOff"]
@@ -157,7 +157,7 @@ def get_hog_member_prots(hog_off, hog_tab, chog_buff, cprot_buff):
     return descendant_prots
 
 
-@numba.njit
+@numba.njit(cache=True)
 def is_taxon_implied(true_tax_lineage, hog_off, hog_tab, chog_buff):
     """
     Check whether the HOG implies the true taxon.

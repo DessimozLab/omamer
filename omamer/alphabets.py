@@ -113,7 +113,7 @@ class Alphabet(object):
         return self.digits
 
 
-@numba.njit
+@numba.njit(cache=True)
 def get_transform(k, DIGITS_AA):
     # k-mer transformation
     t = np.zeros(k, dtype=np.uint64)

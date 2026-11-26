@@ -44,7 +44,7 @@ requirements = [
     "tables>=3.10.1",  # first release supporting numpy 2
     "tqdm",
 ]
-extra_requirements = {"build": ["pysais"]}
+extra_requirements = {"build": ["pydivsufsort"]}
 
 desc = "OMAmer - tree-driven and alignment-free protein assignment to sub-families"
 

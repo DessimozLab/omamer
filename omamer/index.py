@@ -301,10 +301,14 @@ class Index(object):
         # Build suffix array
         LOG.debug(" - building suffix array for sequences")
 
-        from PySAIS import sais
-        # import sais here, otherwise we need it for search-time dependency
+        # libdivsufsort: the same suffix array as SA-IS, about 2x faster;
+        # imported here, otherwise we need it for search-time dependency
+        from pydivsufsort import divsufsort
 
-        sa = sais(seqs)
+        buff = seqs.view(np.uint8)
+        if not buff.flags.writeable:
+            buff = buff.copy()
+        sa = divsufsort(buff)
         sa[:n].sort()  # Sort delimiters by position
         return sa
 

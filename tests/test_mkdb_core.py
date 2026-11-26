@@ -693,3 +693,20 @@ def test_mkdb_kernels_are_cached():
     ]
     for f in kernels:
         assert type(f._cache).__name__ != "NullCache", f.__name__
+
+
+def test_build_suffixarray_matches_sorted_suffixes():
+    """The suffix array is the order of the sorted suffixes, with the n
+    protein delimiters (the smallest letter) first, sorted by position."""
+    from omamer.index import Index
+
+    rng = np.random.default_rng(5)
+    prots = [bytes(rng.choice(np.frombuffer(b"ACDEX", dtype=np.uint8), rng.integers(1, 30))) for _ in range(40)]
+    text = b"".join(p + b" " for p in prots)
+    seqs = np.frombuffer(text, dtype="S1")  # read-only, as a view of bytes
+    sa = Index._build_suffixarray(seqs, len(prots))
+    n = len(prots)
+    expected = sorted(range(len(text)), key=lambda i: text[i:])
+    delims = sorted(i for i in range(len(text)) if text[i] == ord(" "))
+    assert list(sa[:n]) == delims
+    assert list(sa[n:]) == expected[n:]

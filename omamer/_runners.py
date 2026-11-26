@@ -396,9 +396,9 @@ def search(args):
 
 def _ensure_db_build_dependencies_available():
     try:
-        from PySAIS import sais
+        import pydivsufsort  # noqa: F401
     except ImportError:
-        LOG.error("To build OMAmer databases, pysais must be installed. Please ensure you installed omamer with the 'build' extra, e.g. `pip install omamer[build]`")
+        LOG.error("To build OMAmer databases, pydivsufsort must be installed. Please ensure you installed omamer with the 'build' extra, e.g. `pip install omamer[build]`")
         import sys
         sys.exit(1)
 

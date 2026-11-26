@@ -710,3 +710,46 @@ def test_build_suffixarray_matches_sorted_suffixes():
     delims = sorted(i for i in range(len(text)) if text[i] == ord(" "))
     assert list(sa[:n]) == delims
     assert list(sa[n:]) == expected[n:]
+
+
+class _RowTable:
+    """The part of a PyTables table that select_and_strip_OMA_HOGs uses."""
+
+    def __init__(self, rows):
+        self.rows = rows
+
+    def __len__(self):
+        return len(self.rows)
+
+    def __getitem__(self, key):
+        assert isinstance(key, slice)
+        return self.rows[key]
+
+
+def test_select_and_strip_oma_hogs_skips_families_outside_scope(monkeypatch):
+    from omamer.database import DatabaseFromOMABrowser
+    import omamer.database as database
+
+    dt = [("Fam", "i4"), ("ID", "S20"), ("Level", "S10"), ("CompletenessScore", "f4"), ("NrMemberGenes", "i4")]
+    rows = np.array(
+        [
+            (1, b"HOG:0000001.1a", b"A", 1.0, 5), (1, b"HOG:0000001", b"R", 1.0, 10), (1, b"HOG:0000001", b"A", 1.0, 10),
+            (2, b"HOG:0000002", b"Z", 1.0, 50),  # no level in scope
+            (3, b"HOG:0000003", b"A", 0.1, 2),  # too small and incomplete
+            (4, b"HOG:0000004", b"R", 0.2, 7), (4, b"HOG:0000004.2b", b"Y", 0.2, 7),
+            (2, b"HOG:0000005", b"A", 0.9, 1),  # Fam 2 again, not contiguous: its own family
+        ],
+        dtype=dt,
+    )
+    tax = np.array([(b"A", 1), (b"R", 0), (b"sp1", 2)], dtype=[("ID", "S10"), ("Level", "i4")])
+    db = DatabaseFromOMABrowser.__new__(DatabaseFromOMABrowser)
+    db._db_Taxonomy = tax
+    db.root_taxon = "R"
+    db.include_younger_fams = True
+    db.min_fam_size, db.min_fam_completeness, db.logic = 6, 0.5, "OR"
+    for chunk in (2, 3, 100):
+        monkeypatch.setattr(database, "HOG_READ_CHUNK_ROWS", chunk)
+        fam2hogs, hog2oma_hog, hog2tax, hog2gene_nr, hog2comp = db.select_and_strip_OMA_HOGs(_RowTable(rows))
+        assert {k: sorted(v) for k, v in fam2hogs.items()} == {1: [b"1", b"1.1a"], 2: [b"2"], 3: [b"3"]}
+        assert hog2oma_hog[b"3"] == b"HOG:0000005"
+        assert hog2tax[b"1"] == b"R" and hog2tax[b"1.1a"] == b"A" and hog2gene_nr[b"2"] == 7

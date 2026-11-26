@@ -60,6 +60,9 @@ READ_GAP_BYTES = 1 << 20
 # rows of the HOG table appended at once
 APPEND_BATCH_ROWS = 1000000
 
+# rows of the OMA HogLevel table read at once
+HOG_READ_CHUNK_ROWS = 1 << 22
+
 
 @numba.njit(nogil=True, cache=True)
 def _kept_3di_length(src):
@@ -1128,25 +1131,53 @@ class DatabaseFromOMA(Database):
         hog2gene_nr = dict()
         hog2completeness = dict()
 
-        # bookeepers for families
+        # The OMA families are the runs of consecutive rows with the same Fam.
+        # Only the rows with a HOG level inside the taxonomic scope are kept:
+        # _process_oma_hog skips a HOG without such a level and uses only the
+        # in-scope level of a HOG, so the other rows change nothing. The table
+        # is read in chunks: one row-by-row pass over all OMA families took
+        # ~5 min whatever the root taxon.
+        # hog_tab: a PyTables table (OMA browser) or an array (OrthoXML)
+        nrows = len(hog_tab)
+        chunk_rows = HOG_READ_CHUNK_ROWS
+        kept_rows = []
+        kept_run_id = []
+        prev_fam, run = None, 0
+        for s0 in range(0, nrows, chunk_rows):
+            chunk = hog_tab[s0 : min(s0 + chunk_rows, nrows)]
+            fams = chunk["Fam"]
+            new_run = np.empty(len(chunk), dtype=np.bool_)
+            new_run[0] = prev_fam is not None and fams[0] != prev_fam
+            new_run[1:] = fams[1:] != fams[:-1]
+            run_id = run + np.cumsum(new_run)
+            prev_fam, run = fams[-1], run_id[-1]
+            in_scope = np.fromiter(
+                (x in tax2level for x in chunk["Level"].tolist()),
+                dtype=np.bool_,
+                count=len(chunk),
+            )
+            if in_scope.any():
+                kept_rows.append(chunk[in_scope])
+                kept_run_id.append(run_id[in_scope])
+            del chunk
+
         fam = 0
-        curr_fam = hog_tab[0]["Fam"]
-        i = 0
-        j = 0
-
-        for hog_ent in tqdm(
-            hog_tab, disable=is_progress_disabled(), mininterval=10, desc="Parsing HOGs"
-        ):
-            oma_fam = hog_ent["Fam"]
-
-            if oma_fam != curr_fam:
-                # load fam table and sort by HOG ids
-                fam_tab = hog_tab[i:j]
-                fam_tab_sort = np.sort(fam_tab, order="ID")
-
-                # select and strip HOGs of one family
+        if kept_rows:
+            kept_rows = np.concatenate(kept_rows)
+            kept_run_id = np.concatenate(kept_run_id)
+            bounds = np.flatnonzero(np.diff(kept_run_id)) + 1
+            starts = np.concatenate(([0], bounds))
+            ends = np.concatenate((bounds, [len(kept_rows)]))
+            for i, j in tqdm(
+                zip(starts, ends),
+                total=len(starts),
+                disable=is_progress_disabled(),
+                mininterval=10,
+                desc="Parsing HOGs",
+            ):
+                # select and strip HOGs of one family, sorted by HOG ids
                 fam = _process_oma_fam(
-                    fam_tab_sort,
+                    np.sort(kept_rows[i:j], order="ID"),
                     tax2level,
                     fam,
                     fam2hogs,
@@ -1160,30 +1191,6 @@ class DatabaseFromOMA(Database):
                     self.min_fam_completeness,
                     self.logic,
                 )
-
-                # move pointer and update current family
-                i = j
-                curr_fam = oma_fam
-            j += 1
-
-        # end
-        fam_tab = hog_tab[i:j]
-        fam_tab = np.sort(fam_tab, order="ID")
-        fam = _process_oma_fam(
-            fam_tab,
-            tax2level,
-            fam,
-            fam2hogs,
-            hog2oma_hog,
-            hog2tax,
-            hog2gene_nr,
-            hog2completeness,
-            self.root_taxon.encode("ascii"),
-            self.include_younger_fams,
-            self.min_fam_size,
-            self.min_fam_completeness,
-            self.logic,
-        )
 
         if excluded_families:
             matched = {h.split(b".")[0] for h in excluded_roothogs}

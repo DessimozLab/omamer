@@ -211,14 +211,44 @@ def get_hog_taxa(hog_off, sp_tab, prot_sp_off, hog_tab, cprot_buff, tax_tab, cho
 def get_hog2taxa(hog_tab, sp_tab, prot_sp_off, cprot_buff, tax_tab, chog_buff):
     """
     Precompute compact hog2taxa.
+
+    Same taxa as get_hog_taxa, built from root-to-leaf lineages computed once
+    per taxon, and with the same updates of a Python set, so that the taxa
+    of a HOG come out in the same order.
     """
+    tax_parents = tax_tab["ParentOff"]
+    lineages = [
+        tuple(get_root_leaf_offsets(t, tax_parents).tolist())
+        for t in range(len(tax_tab))
+    ]
+    prot_tax = sp_tab["TaxOff"][prot_sp_off].tolist()
+    hog_tax = hog_tab["TaxOff"].tolist()
+    cprot_off = hog_tab["ChildrenProtOff"].tolist()
+    cprot_num = hog_tab["ChildrenProtNum"].tolist()
+    chog_off = hog_tab["ChildrenOff"].tolist()
+    chog_num = hog_tab["ChildrenNum"].tolist()
+    cprot_buff = cprot_buff.tolist()
+    chog_buff = chog_buff.tolist()
+
     buff_off = 0
     hog_taxa_idx = [buff_off]
     hog_taxa_buff = []
     for hog_off in range(hog_tab.size):
-        taxa = get_hog_taxa(
-            hog_off, sp_tab, prot_sp_off, hog_tab, cprot_buff, tax_tab, chog_buff
-        )
+        taxa = set()
+
+        # add taxa induced by member proteins
+        s = cprot_off[hog_off]
+        for tax_off in sorted({prot_tax[p] for p in cprot_buff[s : s + cprot_num[hog_off]]}):
+            taxa.update(lineages[tax_off])
+
+        # add taxa induced by child HOGs (thus exluding their own taxon)
+        s = chog_off[hog_off]
+        for tax_off in sorted({hog_tax[c] for c in chog_buff[s : s + chog_num[hog_off]]}):
+            taxa.update(lineages[tax_off][:-1])
+
+        # remove taxa older than the HOG root-taxon
+        taxa = taxa.difference(lineages[hog_tax[hog_off]][:-1])
+
         buff_off += len(taxa)
         hog_taxa_idx.append(buff_off)
         hog_taxa_buff.extend(taxa)

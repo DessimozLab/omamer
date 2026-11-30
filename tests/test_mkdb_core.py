@@ -864,3 +864,54 @@ def test_hog_depths_and_lca():
     with pytest.raises(ValueError):
         _hog_depths(np.array([1, 0], dtype=np.int32))
 
+
+def _random_hog_table(rng, n_fams=40, n_prots=600, n_tax=60):
+    """
+    HOG table with random trees and taxa, children and member proteins as
+    mkdb stores them (offsets into children buffers, -1 without children)
+    """
+    tax_parents = np.array([-1] + [rng.integers(i) for i in range(1, n_tax)], dtype=np.int32)
+    parents, _ = _random_hogs(rng, n_fams)
+    n = len(parents)
+    hog_tax = rng.integers(n_tax, size=n)
+    prot_hog = rng.integers(n, size=n_prots)
+    dt = [(c, np.int64) for c in ("TaxOff", "ParentOff", "ChildrenOff", "ChildrenNum", "ChildrenProtOff", "ChildrenProtNum")]
+    tab = np.zeros(n, dtype=dt)
+    tab["TaxOff"], tab["ParentOff"] = hog_tax, parents
+    chog, cprot = [], []
+    for h in range(n):
+        ch = list(np.flatnonzero(parents == h))
+        tab[h]["ChildrenOff"] = len(chog) if ch else -1
+        tab[h]["ChildrenNum"] = len(ch)
+        chog += ch
+        cp = list(np.flatnonzero(prot_hog == h))
+        tab[h]["ChildrenProtOff"] = len(cprot) if cp else -1
+        tab[h]["ChildrenProtNum"] = len(cp)
+        cprot += cp
+    tax_tab = np.zeros(n_tax, dtype=[("ParentOff", np.int32)])
+    tax_tab["ParentOff"] = tax_parents
+    return tab, np.array(chog, dtype=np.int64), np.array(cprot, dtype=np.int64), tax_tab
+
+
+@pytest.mark.parametrize("seed", range(3))
+def test_get_hog2taxa_matches_per_hog_taxa(seed):
+    """get_hog2taxa gives the taxa of get_hog_taxa, in the same order"""
+    from omamer.hierarchy import get_hog2taxa, get_hog_taxa
+
+    rng = np.random.default_rng(seed)
+    hog_tab, chog_buff, cprot_buff, tax_tab = _random_hog_table(rng)
+    sp_tab = np.zeros(30, dtype=[("TaxOff", np.int64)])
+    sp_tab["TaxOff"] = rng.integers(len(tax_tab), size=30)
+    prot_sp_off = rng.integers(30, size=cprot_buff.max() + 1)
+
+    idx, buff = [0], []
+    for h in range(len(hog_tab)):
+        taxa = get_hog_taxa(h, sp_tab, prot_sp_off, hog_tab, cprot_buff, tax_tab, chog_buff)
+        buff.extend(taxa)
+        idx.append(len(buff))
+    got_idx, got_buff = get_hog2taxa(hog_tab, sp_tab, prot_sp_off, cprot_buff, tax_tab, chog_buff)
+    np.testing.assert_array_equal(got_idx, np.array(idx, dtype=np.uint32))
+    np.testing.assert_array_equal(got_buff, np.array(buff, dtype=np.uint32))
+    # set order is not sorted order for these taxa
+    assert any(list(buff[a:b]) != sorted(buff[a:b]) for a, b in zip(idx[:-1], idx[1:]))
+

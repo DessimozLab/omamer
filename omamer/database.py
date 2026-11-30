@@ -160,6 +160,36 @@ def _median_seq_lengths(hog_parents, cprot_off, cprot_num, cprot_buff, prot_seq_
     return median
 
 
+def read_records(buffer, offsets, lengths):
+    """
+    The records buffer[offsets[i] : offsets[i] + lengths[i]], concatenated in
+    this order. The records are read in blocks of about READ_BLOCK_BYTES, in
+    the order of their offsets; a gap larger than READ_GAP_BYTES ends a block.
+    """
+    offsets = np.asarray(offsets, dtype=np.int64)
+    lengths = np.asarray(lengths, dtype=np.int64)
+    out = np.empty(int(lengths.sum()), dtype=buffer.dtype)
+    if len(offsets) == 0:
+        return out
+    dst_start = np.zeros(len(offsets), dtype=np.int64)
+    np.cumsum(lengths[:-1], out=dst_start[1:])
+    order = np.argsort(offsets, kind="stable")
+    so, sl = offsets[order], lengths[order]
+    # positions after which the gap to the next record is too large to read
+    gap_ends = np.flatnonzero(so[1:] - (so[:-1] + sl[:-1]) > READ_GAP_BYTES) + 1
+    i = 0
+    while i < len(so):
+        j = max(i + 1, int(np.searchsorted(so, so[i] + READ_BLOCK_BYTES, "left")))
+        g = np.searchsorted(gap_ends, i, "right")
+        if g < len(gap_ends):
+            j = min(j, int(gap_ends[g]))
+        lo, hi = so[i], int((so[i:j] + sl[i:j]).max())
+        block = np.asarray(buffer[lo:hi])
+        _gather_records(block, so[i:j] - lo, sl[i:j], dst_start[order[i:j]], out)
+        i = j
+    return out
+
+
 def read_3di_records(ss_buffer, offsets, lengths):
     """
     3Di buffer of the records ss_buffer[offsets[i] : offsets[i] + lengths[i]],
@@ -1736,10 +1766,7 @@ class DatabaseFromOMABrowser(DatabaseFromOMA):
         genome_tab = h5file.root.Genome[:]
         ent_tab = h5file.root.Protein.Entries
 
-        # load entire sequence buffer into memory if we are computing for more than 100 species
         oma_seq_buffer = h5file.root.Protein.SequenceBuffer
-        if len(species) > 100:
-            oma_seq_buffer = oma_seq_buffer[:]
 
         # temporary mappers and booking for latter
         sp2sp_off = dict(
@@ -1754,7 +1781,9 @@ class DatabaseFromOMABrowser(DatabaseFromOMA):
 
         # store rows for species and protein tables and sequence buffer
         sp_rows = [()] * len(species)  # keep sorted
-        seq_buffs = []
+        # where the sequences of the proteins are in the OMA sequence buffer
+        seq_offsets = []
+        seq_lengths = []
         # OMA entry numbers of the proteins, to find their 3Di sequences
         entry_nrs = []
 
@@ -1808,14 +1837,9 @@ class DatabaseFromOMABrowser(DatabaseFromOMA):
                     seq_offs = sp_ent_tab["SeqBufferOffset"][keep].astype(np.int64)
                     seq_lens = sp_ent_tab["SeqBufferLength"][keep].astype(np.int64)
 
-                    # sequences with their terminator, read as one span
-                    lo = seq_offs.min()
-                    span = oma_seq_buffer[lo : (seq_offs + seq_lens).max()]
-                    dst_start = np.zeros(len(keep), dtype=np.int64)
-                    np.cumsum(seq_lens[:-1], out=dst_start[1:])
-                    seq = np.empty(int(seq_lens.sum()), dtype=span.dtype)
-                    _gather_records(span, seq_offs - lo, seq_lens, dst_start, seq)
-                    seq_buffs.append(seq)
+                    # sequences with their terminator, read after the loop
+                    seq_offsets.append(seq_offs)
+                    seq_lengths.append(seq_lens)
 
                     # protein rows and ids
                     oma_ids = [
@@ -1853,10 +1877,15 @@ class DatabaseFromOMABrowser(DatabaseFromOMA):
 
         prot_tab.flush()
 
+        # the sequences, read in blocks of the OMA sequence buffer instead of
+        # the whole buffer (12 GB) or one read per protein
+        seq_buff = read_records(
+            oma_seq_buffer, np.concatenate(seq_offsets), np.concatenate(seq_lengths)
+        )
+
         # cleanup, ensure gc
         del genome_tab, ent_tab, oma_seq_buffer
 
-        seq_buff = np.concatenate(seq_buffs)
         return (fam2hogs, hog2protoffs, hog2tax, hog2oma_hog, seq_buff, entry_nrs)
 
     def load_3di_sequences(self, structure_h5file, entry_nrs):

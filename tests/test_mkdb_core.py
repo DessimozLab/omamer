@@ -962,3 +962,23 @@ def test_filter_suffixarray(n_chunks):
     np.testing.assert_array_equal(got_mask, sa_mask[expected])
     assert got_sa.dtype == sa.dtype and got_mask.dtype == sa_mask.dtype
 
+
+@pytest.mark.parametrize("block_bytes", [7, 64, 1 << 20])
+@pytest.mark.parametrize("gap_bytes", [0, 3, 1 << 20])
+def test_read_records(monkeypatch, block_bytes, gap_bytes):
+    """The block reader gives the requested records, in the requested order,
+    for any block and gap size"""
+    import omamer.database as database
+
+    rng = np.random.default_rng(block_bytes + gap_bytes)
+    records = [bytes(rng.integers(65, 91, rng.integers(1, 30))) + b"\0" for _ in range(300)]
+    buff = np.frombuffer(b"".join(records), dtype="S1")
+    offsets = np.cumsum([0] + [len(r) for r in records[:-1]])
+    lengths = np.array([len(r) for r in records])
+    req = rng.permutation(len(records))[:150]
+    monkeypatch.setattr(database, "READ_BLOCK_BYTES", block_bytes)
+    monkeypatch.setattr(database, "READ_GAP_BYTES", gap_bytes)
+    got = database.read_records(buff, offsets[req], lengths[req])
+    assert got.dtype == np.dtype("S1")
+    assert got.tobytes() == b"".join(records[i] for i in req)
+    assert len(database.read_records(buff, [], [])) == 0

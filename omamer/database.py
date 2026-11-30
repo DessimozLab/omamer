@@ -1791,20 +1791,12 @@ class DatabaseFromOMABrowser(DatabaseFromOMA):
             "/", "ProteinIDBuffer", tables.StringAtom(1), (0,), filters=self._compr
         )
 
-        # the proteins are appended in batches: one append per protein takes
-        # ~1 h for LUCA
-        prot_rows = []
-        prot_ids = []
+        # the selected OMA HOG ids, sorted, to select the entries of a species
+        # with a binary search instead of one Python iteration per entry
+        # (26.5 M for LUCA); np.isin would sort them again for every species
+        sel_oma_hogs = np.sort(np.array(list(oma_hog2hog)))
+        prot_dtype = prot_tab.dtype
         id_off = 0
-
-        def append_proteins():
-            if prot_rows:
-                prot_tab.append(prot_rows)
-                prot_id_buff.append(
-                    np.frombuffer(b"".join(prot_ids), dtype=tables.StringAtom(1))
-                )
-                prot_rows.clear()
-                prot_ids.clear()
 
         for r in tqdm(
             genome_tab,
@@ -1822,46 +1814,56 @@ class DatabaseFromOMABrowser(DatabaseFromOMA):
             if sp in species:
                 sp_off = sp2sp_off[sp]
 
-                # load sub entry table for species
-                entry_off = r["EntryOff"]
-                entry_num = r["TotEntries"]
-                sp_ent_tab = ent_tab[entry_off : entry_off + entry_num]
+                # the entries of the species
+                entry_off = int(r["EntryOff"])
+                entry_end = entry_off + int(r["TotEntries"])
+                sp_ent_tab = ent_tab.read(entry_off, entry_end)
+                oma_hogs = sp_ent_tab["OmaHOG"]
 
-                for rr in sp_ent_tab:
-                    oma_hog = rr["OmaHOG"]
+                # select proteins that are members of selected OMA HOGs
+                pos = np.searchsorted(sel_oma_hogs, oma_hogs)
+                pos[pos == len(sel_oma_hogs)] = 0
+                keep = np.flatnonzero(sel_oma_hogs[pos] == oma_hogs)
+                if len(keep) > 0:
+                    nrs = sp_ent_tab["EntryNr"][keep]
+                    seq_offs = sp_ent_tab["SeqBufferOffset"][keep].astype(np.int64)
+                    seq_lens = sp_ent_tab["SeqBufferLength"][keep].astype(np.int64)
 
-                    # select protein if member of selected OMA HOG
-                    if oma_hog not in oma_hog2hog:
-                        continue
-
-                    # sequence
-                    oma_seq_off = rr["SeqBufferOffset"]
-                    seq_len = rr["SeqBufferLength"] - np.uint64(1)
-                    seq = oma_seq_buffer[oma_seq_off : oma_seq_off + seq_len + np.uint64(1)]
+                    # sequences with their terminator, read as one span
+                    lo = seq_offs.min()
+                    span = oma_seq_buffer[lo : (seq_offs + seq_lens).max()]
+                    dst_start = np.zeros(len(keep), dtype=np.int64)
+                    np.cumsum(seq_lens[:-1], out=dst_start[1:])
+                    seq = np.empty(int(seq_lens.sum()), dtype=span.dtype)
+                    _gather_records(span, seq_offs - lo, seq_lens, dst_start, seq)
                     seq_buffs.append(seq)
 
-                    # store protein row and id
-                    oma_id = "{}{:05d}".format(
-                        sp_code.decode("ascii"), rr["EntryNr"] - entry_off
-                    ).encode("ascii")
-                    prot_rows.append((id_off, len(oma_id), sp_off, 0, seq_len))
-                    prot_ids.append(oma_id)
-                    id_off += len(oma_id)
-                    entry_nrs.append(rr["EntryNr"])
-                    if len(prot_rows) >= 1000000:
-                        append_proteins()
+                    # protein rows and ids
+                    oma_ids = [
+                        b"%s%05d" % (sp_code, nr - entry_off) for nr in nrs.tolist()
+                    ]
+                    id_lens = np.array([len(x) for x in oma_ids], dtype=np.int64)
+                    rows = np.zeros(len(keep), dtype=prot_dtype)
+                    rows["IDBufferOff"][0] = id_off
+                    np.cumsum(id_lens[:-1], out=rows["IDBufferOff"][1:])
+                    rows["IDBufferOff"][1:] += id_off
+                    rows["IDLen"] = id_lens
+                    rows["SpeOff"] = sp_off
+                    rows["SeqLen"] = seq_lens - 1
+                    prot_tab.append(rows)
+                    prot_id_buff.append(
+                        np.frombuffer(b"".join(oma_ids), dtype=tables.StringAtom(1))
+                    )
+                    id_off += int(id_lens.sum())
+                    entry_nrs.extend(nrs.tolist())
 
                     # track hog and family
-                    hog = oma_hog2hog[oma_hog]
-                    hog2protoffs[hog].add(prot_off)
-
-                    # update offset of protein row in table
-                    prot_off += 1
+                    for oma_hog in oma_hogs[keep].tolist():
+                        hog2protoffs[oma_hog2hog[oma_hog]].add(prot_off)
+                        prot_off += 1
 
                 # store species info
                 sp_rows[sp2sp_off[sp]] = (sp, 0)
-
-        append_proteins()
 
         # fill species and protein tables
         sp_tab = self.db.create_table(

@@ -686,7 +686,10 @@ def test_mkdb_kernels_are_cached():
     import omamer.index as index
 
     kernels = [
-        index._compute_mask_and_filter, index._same_kmer, index._compute_many_lca_hogs,
+        index._compute_mask_and_filter, index._same_kmer, index._kmer_run_end,
+        index._kmer_chunk_bounds, index._hog_depths, index._lca2, index._kmer_lca_hogs,
+        index._kmer_table_chunk, index._compact_table_buff, index._fill_table_idx_gaps,
+        index._kmer_code, index._shift_offsets,
         index._compute_kmer_table, index.count_family_occurrence, index.cumulate_counts_nfams,
         hierarchy.get_lca_off, hierarchy.get_root_leaf_offsets,
         database._kept_3di_length, database._normalise_3di_block, database._gather_records,
@@ -753,3 +756,111 @@ def test_select_and_strip_oma_hogs_skips_families_outside_scope(monkeypatch):
         assert {k: sorted(v) for k, v in fam2hogs.items()} == {1: [b"1", b"1.1a"], 2: [b"2"], 3: [b"3"]}
         assert hog2oma_hog[b"3"] == b"HOG:0000005"
         assert hog2tax[b"1"] == b"R" and hog2tax[b"1.1a"] == b"A" and hog2gene_nr[b"2"] == 7
+
+
+def _random_hogs(rng, n_fams):
+    """
+    families of 1-12 HOGs with random trees (parents before children, as in
+    mkdb), contiguous and in family order
+    """
+    parents, fams = [], []
+    for f in range(n_fams):
+        base = len(parents)
+        for i in range(rng.integers(1, 13)):
+            parents.append(-1 if i == 0 else base + rng.integers(i))
+            fams.append(f)
+    return np.array(parents, dtype=np.int32), np.array(fams, dtype=np.int64)
+
+
+def _kmer_table_inputs(alphabet, k, rng, n_fams=30, n_prots=300, letters="ASTDNW"):
+    """
+    Random proteins over a few letters (long k-mer runs, several HOGs and
+    families per k-mer), with the sa sorted on the translated k-mers and
+    filtered as mkdb does.
+    """
+    hog_parents, hog_fams = _random_hogs(rng, n_fams)
+    seqs = ["".join(rng.choice(list(letters), rng.integers(k, 40))) for _ in range(n_prots)]
+    seq_buff = np.frombuffer(("".join(s + " " for s in seqs)).encode(), dtype="|S1")
+    translated = alphabet.translate(seq_buff)
+    tr = translated.view(np.uint8)
+    sa, sa_mask = [], []
+    off = 0
+    for s in seqs:
+        hog = rng.integers(len(hog_parents))
+        for i in range(len(s) - k + 1):
+            sa.append(off + i)
+            sa_mask.append(hog)
+        off += len(s) + 1
+    order = sorted(range(len(sa)), key=lambda i: (tr[sa[i] : sa[i] + k].tobytes(), sa[i]))
+    sa = np.array(sa, dtype=np.int64)[order]
+    sa_mask = np.array(sa_mask, dtype=np.uint32)[order]
+    return seq_buff, translated, sa, sa_mask, hog_fams, hog_parents
+
+
+@pytest.mark.parametrize("seed", range(4))
+@pytest.mark.parametrize("n", [21, 13])
+@pytest.mark.parametrize("max_df", [0, 1, 3])
+def test_kmer_table_matches_reference(seed, n, max_df):
+    """
+    The allocation-free, chunked k-mer table kernel gives the output of the
+    previous serial kernel (np.unique + root-to-leaf LCA per k-mer) for any
+    number of chunks, including cuts that fall inside a k-mer run.
+    """
+    from _kmer_reference import _compute_kmer_table as reference
+
+    from omamer.alphabets import Alphabet
+    from omamer.index import _compute_kmer_table, _kmer_chunk_bounds
+
+    alphabet = Alphabet(n=n)
+    k = 3
+    rng = np.random.default_rng(100 * seed + 10 * n + max_df)
+    seq_buff, translated, sa, sa_mask, hog_fams, hog_parents = _kmer_table_inputs(alphabet, k, rng)
+
+    def run(kernel, *extra, max_df=max_df):
+        table_idx = np.zeros(len(alphabet.DIGITS_AA) ** k + 1, dtype=np.uint32)
+        table_buff = np.zeros(len(sa_mask), dtype=np.uint32)
+        counts = np.zeros(len(hog_parents), dtype=np.uint64)
+        n_buff = kernel(
+            sa, seq_buff, translated, sa_mask, hog_fams, hog_parents,
+            table_idx, table_buff, counts, k,
+            alphabet.DIGITS_AA, alphabet.DIGITS_AA_LOOKUP, max_df, *extra,
+        )
+        return n_buff, table_idx, table_buff[:n_buff], counts
+
+    expected = run(reference)
+    # k-mers with several LCA HOGs, and LCA HOGs that are not leaves
+    assert np.max(np.diff(expected[1].astype(np.int64))) > 3
+    assert not set(expected[2]) <= set(sa_mask)
+    if max_df:
+        assert np.any(run(reference, max_df=0)[3] != expected[3])
+    # the naive cuts fall inside k-mer runs and are moved
+    bounds = _kmer_chunk_bounds(sa, translated.view(np.uint8), k, 7)
+    assert np.any(bounds != (len(sa) * np.arange(8)) // 7)
+    for n_chunks in (1, 2, 3, 7, len(sa) + 5):
+        got = run(_compute_kmer_table, n_chunks)
+        assert got[0] == expected[0]
+        for g, e in zip(got[1:], expected[1:]):
+            np.testing.assert_array_equal(g, e)
+
+
+def test_hog_depths_and_lca():
+    """depths and pairwise LCAs agree with the root-to-leaf paths"""
+    from omamer.index import _hog_depths, _lca2
+
+    rng = np.random.default_rng(3)
+    parents, fams = _random_hogs(rng, 50)
+    depth = _hog_depths(parents)
+    paths = [list(get_root_leaf_offsets(h, parents)) for h in range(len(parents))]
+    assert [len(p) - 1 for p in paths] == list(depth)
+    for _ in range(2000):
+        a, b = rng.integers(len(parents), size=2)
+        if fams[a] != fams[b]:
+            continue
+        common = [x for x, y in zip(paths[a], paths[b]) if x == y]
+        assert _lca2(a, b, parents, depth) == common[-1]
+    # children listed before their parents
+    rev = np.array([1, 2, 3, -1], dtype=np.int32)
+    assert list(_hog_depths(rev)) == [3, 2, 1, 0]
+    with pytest.raises(ValueError):
+        _hog_depths(np.array([1, 0], dtype=np.int32))
+

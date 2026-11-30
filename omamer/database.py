@@ -125,6 +125,41 @@ def _gather_records(src, src_start, src_len, dst_start, dst):
         ]
 
 
+@numba.njit(cache=True)
+def _median_seq_lengths(hog_parents, cprot_off, cprot_num, cprot_buff, prot_seq_lens):
+    """
+    median sequence length of the member proteins of every HOG (its own and
+    those of its descendants), truncated to an integer; 0 without members
+    """
+    n = len(hog_parents)
+    # number of member proteins of every HOG
+    off = np.zeros(n + 1, dtype=np.int64)
+    for h in range(n):
+        x = h
+        while x != -1:
+            off[x + 1] += cprot_num[h]
+            x = hog_parents[x]
+    off = np.cumsum(off)
+
+    # their sequence lengths, by HOG
+    fill = off[:-1].copy()
+    lens = np.empty(off[n], dtype=np.float64)
+    for h in range(n):
+        for i in range(cprot_off[h], cprot_off[h] + cprot_num[h]):
+            seq_len = prot_seq_lens[cprot_buff[i]]
+            x = h
+            while x != -1:
+                lens[fill[x]] = seq_len
+                fill[x] += 1
+                x = hog_parents[x]
+
+    median = np.zeros(n, dtype=np.uint32)
+    for h in range(n):
+        if off[h + 1] > off[h]:
+            median[h] = np.uint32(np.median(lens[off[h] : off[h + 1]]))
+    return median
+
+
 def read_3di_records(ss_buffer, offsets, lengths):
     """
     3Di buffer of the records ss_buffer[offsets[i] : offsets[i] + lengths[i]],
@@ -770,70 +805,14 @@ class Database(object):
         """
         Compute the median sequence length for each HOG
         """
-
-        def compute_median_seq_len(
-            hog_off, hog_tab, chog_buff, prot_seq_lens, cprot_buff, median_seq_lengths
-        ):
-            def _compute_median_seq_len(
-                hog_off,
-                parent2seq_lengths,
-                prot_seq_lens,
-                hog_tab2,
-                cprot_buff,
-                median_seq_lengths,
-            ):
-                # compute HOG sequence lengths
-                seq_lengths = list(
-                    map(
-                        lambda x: prot_seq_lens[x],
-                        get_hog_child_prots(hog_off, hog_tab2, cprot_buff),
-                    )
-                )
-
-                # merge these with child sequence lentgths (stored in parent2seq_lengths)
-                seq_lengths = seq_lengths + parent2seq_lengths[hog_off]
-
-                # store in parent2seq_lengths
-                parent2seq_lengths[hog_tab2["ParentOff"][hog_off]] += seq_lengths
-
-                # store median
-                median_seq_lengths[hog_off] = np.median(seq_lengths)
-
-                return parent2seq_lengths
-
-            parent2seq_lengths = defaultdict(list)
-
-            parent2seq_lengths = traverse(
-                hog_off,
-                hog_tab,
-                chog_buff,
-                parent2seq_lengths,
-                _compute_median_seq_len,
-                None,
-                _compute_median_seq_len,
-                prot_seq_lens=prot_seq_lens,
-                hog_tab2=hog_tab,
-                cprot_buff=cprot_buff,
-                median_seq_lengths=median_seq_lengths,
-            )
-
-        fam_tab = self._db_Family[:]
         hog_tab = self._db_HOG[:]
-        chog_buff = self._db_ChildrenHOG[:]
-        cprot_buff = self._db_ChildrenProt[:]
-        prot_seq_lens = self._db_Protein.col("SeqLen")
-
-        median_seq_lengths = np.zeros(hog_tab.size, dtype=np.uint32)
-        for hog_off in fam_tab["HOGoff"]:
-            compute_median_seq_len(
-                hog_off,
-                hog_tab,
-                chog_buff,
-                prot_seq_lens,
-                cprot_buff,
-                median_seq_lengths,
-            )
-
+        median_seq_lengths = _median_seq_lengths(
+            hog_tab["ParentOff"],
+            hog_tab["ChildrenProtOff"],
+            hog_tab["ChildrenProtNum"],
+            self._db_ChildrenProt[:],
+            self._db_Protein.col("SeqLen"),
+        )
         self._db_HOG.modify_column(colname="MedianSeqLen", column=median_seq_lengths)
 
     def add_metadata(self):

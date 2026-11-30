@@ -689,7 +689,7 @@ def test_mkdb_kernels_are_cached():
         index._compute_mask_and_filter, index._same_kmer, index._kmer_run_end,
         index._kmer_chunk_bounds, index._hog_depths, index._lca2, index._kmer_lca_hogs,
         index._kmer_table_chunk, index._compact_table_buff, index._fill_table_idx_gaps,
-        index._kmer_code, index._shift_offsets,
+        index._kmer_code, index._shift_offsets, database._median_seq_lengths,
         index._compute_kmer_table, index.count_family_occurrence, index.cumulate_counts_nfams,
         hierarchy.get_lca_off, hierarchy.get_root_leaf_offsets,
         database._kept_3di_length, database._normalise_3di_block, database._gather_records,
@@ -915,3 +915,32 @@ def test_get_hog2taxa_matches_per_hog_taxa(seed):
     # set order is not sorted order for these taxa
     assert any(list(buff[a:b]) != sorted(buff[a:b]) for a, b in zip(idx[:-1], idx[1:]))
 
+
+@pytest.mark.parametrize("seed", range(3))
+def test_median_seq_lengths(seed):
+    """median of the lengths of the proteins of a HOG and its descendants,
+    truncated as the uint32 column does"""
+    from omamer.database import _median_seq_lengths
+
+    rng = np.random.default_rng(seed)
+    hog_tab, chog_buff, cprot_buff, _ = _random_hog_table(rng)
+    seq_lens = rng.integers(20, 3000, size=cprot_buff.max() + 1).astype(np.uint32)
+
+    def members(h):
+        s, m = hog_tab[h]["ChildrenProtOff"], hog_tab[h]["ChildrenProtNum"]
+        out = list(cprot_buff[s : s + m])
+        for c in np.flatnonzero(hog_tab["ParentOff"] == h):
+            out += members(c)
+        return out
+
+    expected = np.zeros(len(hog_tab), dtype=np.uint32)
+    for h in range(len(hog_tab)):
+        m = members(h)
+        if m:
+            expected[h] = np.median(seq_lens[m])
+    got = _median_seq_lengths(
+        hog_tab["ParentOff"], hog_tab["ChildrenProtOff"], hog_tab["ChildrenProtNum"], cprot_buff, seq_lens
+    )
+    np.testing.assert_array_equal(got, expected)
+    # HOGs without members (0) and many different medians
+    assert np.any(expected == 0) and len(set(expected)) > 10

@@ -21,6 +21,8 @@
     You should have received a copy of the GNU Lesser General Public License
     along with OMAmer. If not, see <http://www.gnu.org/licenses/>.
 """
+import gc
+
 from property_manager import lazy_property
 import numba
 import numpy as np
@@ -519,6 +521,12 @@ class Index(object):
         for modality, buff in (("seq", seq_buff), ("ss", ss_buff)):
             if buff is None:
                 continue
+            # free the large arrays of the database build and of the previous
+            # modality that are only held by reference cycles: the index build
+            # creates too few Python objects to trigger a full collection, and
+            # without it the peak memory varied between runs (Vertebrata
+            # 36-54 GB)
+            gc.collect()
             # build suffix array with option to translate the sequence buffer first
             translated = self.alphabet.translate(buff)
             sa = self._build_suffixarray(translated, len(self.db._db_Protein))

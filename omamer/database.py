@@ -116,11 +116,24 @@ class Database(object):
         if "/Index" in self.db:
             self.ki = Index(self)
         if self.mode == "r":
-            self._check_db_version()
+            try:
+                self._check_db_version()
+            except Exception:
+                self.db.close()
+                raise
 
     def _check_db_version(self):
         # check that the database version is the same minor version as us.
-        db_version = parse_version(self.get_metadata()["omamer version"])
+        attrs = self.db.root._v_attrs
+        if "omamer_version" not in attrs:
+            # databases built with OMAmer <= 0.2.3 do not store their version
+            raise RuntimeError(
+                "Database {} was built with OMAmer <= 0.2.3 and cannot be used "
+                "with OMAmer {}. Please download or build a new database.".format(
+                    self.filename, __version__
+                )
+            )
+        db_version = parse_version(attrs["omamer_version"])
         my_version = parse_version(__version__)
         if (db_version.major == my_version.major) and (
             db_version.minor == my_version.minor

@@ -3,6 +3,12 @@
 
 ## Unreleased
 
+### Fixed
+
+- Opening a database built with OMAmer <= 0.2.3 failed with an unhelpful
+  `InvalidVersion: '<= 0.2.3'` error; it now says that the database is too
+  old and must be replaced
+
 ## Version 2.2.0
 
 ### Changed

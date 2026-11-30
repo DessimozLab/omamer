@@ -1,7 +1,9 @@
 """
-The k-mer table kernel of mkdb before the allocation-free rewrite (one
-np.unique and one root-to-leaf LCA per k-mer), kept as the reference that the
-current kernel must reproduce.
+References that the current mkdb index build must reproduce:
+- the k-mer table kernel before the allocation-free rewrite (one np.unique and
+  one root-to-leaf LCA per k-mer);
+- the suffix array of the translated buffer, filtered and with the HOG of each
+  suffix, which _sort_kmers replaces.
 """
 import numba
 import numpy as np
@@ -129,3 +131,42 @@ def _compute_kmer_table(
     # fill until the end
     table_idx[kk:] = ii_table_buff
     return ii_table_buff
+
+
+def filtered_suffixarray(seq_buff, translated, prot_hog, prot_sp, sp_filter, k):
+    """
+    the suffix array of the translated buffer without the suffixes of hidden
+    species and those within k - 1 letters of a protein end, and the HOG of
+    each, as mkdb computed them before _sort_kmers
+    """
+    from pydivsufsort import divsufsort
+
+    n = len(prot_hog)
+    sa = divsufsort(translated.view(np.uint8).copy())
+    sa[:n].sort()  # Sort delimiters by position
+    sa_mask = np.zeros(sa.shape, dtype=np.uint32)
+    sa_filter = np.zeros(sa.shape, dtype=np.bool_)
+    _compute_mask_and_filter(sa, sa_mask, sa_filter, k, n, prot_sp, prot_hog, sp_filter)
+    sa = sa[~sa_filter[sa]]
+    return sa, sa_mask[sa]
+
+
+@numba.njit(parallel=True)
+def _compute_mask_and_filter(
+    sa, sa_mask, sa_filter, k, n, prot2spoff, prot2hogoff, sp_filter
+):
+    """
+    1. compute a mapper between suffixes and HOGs
+    2. simultaneously, compute suffix filter for species and suffixes < k
+    """
+    for i in numba.prange(n):
+        # leverages the sorted protein delimiters at the beggining of the sa to get the suffix offsets by protein
+        s = (sa[i - 1] if i > 0 else -1) + 1
+        e = sa[i] + 1
+        sa_mask[s:e] = prot2hogoff[i]
+        if sp_filter[prot2spoff[i]]:
+            sa_filter[s:e] = True
+        else:
+            sa_filter[(e - k) : e] = True
+
+

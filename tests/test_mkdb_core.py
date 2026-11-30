@@ -686,34 +686,18 @@ def test_mkdb_kernels_are_cached():
     import omamer.index as index
 
     kernels = [
-        index._compute_mask_and_filter, index._same_kmer, index._kmer_run_end,
+        index._delimiters, index._count_kmer_buckets, index._scatter_kmer_buckets,
+        index._sort_kmer_bucket, index._sort_kmer_buckets, index._protein_chunks,
+        index._bucket_groups, index._sort_kmers, index._same_kmer, index._kmer_run_end,
         index._kmer_chunk_bounds, index._hog_depths, index._lca2, index._kmer_lca_hogs,
         index._kmer_table_chunk, index._compact_table_buff, index._fill_table_idx_gaps,
         index._kmer_code, index._shift_offsets, database._median_seq_lengths,
-        index._count_kept_suffixes, index._gather_kept_suffixes, index._filter_suffixarray,
         index._compute_kmer_table, index.count_family_occurrence, index.cumulate_counts_nfams,
         hierarchy.get_lca_off, hierarchy.get_root_leaf_offsets,
         database._kept_3di_length, database._normalise_3di_block, database._gather_records,
     ]
     for f in kernels:
         assert type(f._cache).__name__ != "NullCache", f.__name__
-
-
-def test_build_suffixarray_matches_sorted_suffixes():
-    """The suffix array is the order of the sorted suffixes, with the n
-    protein delimiters (the smallest letter) first, sorted by position."""
-    from omamer.index import Index
-
-    rng = np.random.default_rng(5)
-    prots = [bytes(rng.choice(np.frombuffer(b"ACDEX", dtype=np.uint8), rng.integers(1, 30))) for _ in range(40)]
-    text = b"".join(p + b" " for p in prots)
-    seqs = np.frombuffer(text, dtype="S1")  # read-only, as a view of bytes
-    sa = Index._build_suffixarray(seqs, len(prots))
-    n = len(prots)
-    expected = sorted(range(len(text)), key=lambda i: text[i:])
-    delims = sorted(i for i in range(len(text)) if text[i] == ord(" "))
-    assert list(sa[:n]) == delims
-    assert list(sa[n:]) == expected[n:]
 
 
 class _RowTable:
@@ -947,22 +931,6 @@ def test_median_seq_lengths(seed):
     assert np.any(expected == 0) and len(set(expected)) > 10
 
 
-@pytest.mark.parametrize("n_chunks", [1, 2, 7, 1000])
-def test_filter_suffixarray(n_chunks):
-    """the parallel filter gives sa[~sa_filter[sa]] and sa_mask[that]"""
-    from omamer.index import _filter_suffixarray
-
-    rng = np.random.default_rng(n_chunks)
-    sa = rng.permutation(500).astype(np.int64)
-    sa_filter = rng.random(500) < 0.3
-    sa_mask = rng.integers(50, size=500).astype(np.uint32)
-    got_sa, got_mask = _filter_suffixarray(sa, sa_filter, sa_mask, n_chunks)
-    expected = sa[~sa_filter[sa]]
-    np.testing.assert_array_equal(got_sa, expected)
-    np.testing.assert_array_equal(got_mask, sa_mask[expected])
-    assert got_sa.dtype == sa.dtype and got_mask.dtype == sa_mask.dtype
-
-
 @pytest.mark.parametrize("block_bytes", [7, 64, 1 << 20])
 @pytest.mark.parametrize("gap_bytes", [0, 3, 1 << 20])
 def test_read_records(monkeypatch, block_bytes, gap_bytes):
@@ -1017,3 +985,58 @@ def test_read_slices_in_worker_processes(tmp_path, monkeypatch):
             got = database.read_records(h.root.Buff, offsets, lengths, workers)
             assert got.tobytes() == b"".join(buff[o : o + n].tobytes() for o, n in zip(offsets, lengths))
 
+
+@pytest.mark.parametrize("n_letters", [21, 13])
+@pytest.mark.parametrize("n_chunks", [1, 3, 50])
+def test_sort_kmers_matches_filtered_suffixarray(n_letters, n_chunks):
+    """
+    _sort_kmers gives the filtered suffix array of the translated buffer and
+    its HOGs, up to the order of the suffixes within a k-mer: the same k-mers
+    in the same order, each with the same positions and HOGs
+    """
+    pytest.importorskip("pydivsufsort")
+    from _kmer_reference import filtered_suffixarray
+
+    from omamer.alphabets import Alphabet, get_transform
+    from omamer.index import _delimiters, _sort_kmers
+
+    alphabet = Alphabet(n=n_letters)
+    k = 4
+    rng = np.random.default_rng(n_letters + n_chunks)
+    letters = list("ACDEFGHIKLMNPQRSTVWXY")
+    # proteins of 0-40 letters (some shorter than k), a few letters each
+    # (long k-mer runs), some repeated
+    prots = ["".join(rng.choice(letters[: rng.integers(2, 21)], rng.integers(0, 40))) for _ in range(150)]
+    prots += prots[:20]
+    seq_buff = np.frombuffer("".join(p + " " for p in prots).encode(), dtype="S1")
+    translated = alphabet.translate(seq_buff)
+    n = len(prots)
+    prot_hog = rng.integers(0, 30, n).astype(np.uint32)
+    prot_sp = rng.integers(0, 5, n).astype(np.int32)
+    sp_filter = np.array([False, True, False, False, False])
+
+    exp_sa, exp_mask = filtered_suffixarray(seq_buff, translated, prot_hog, prot_sp, sp_filter, k)
+    seq_u8 = seq_buff.view(np.uint8)
+    prot_end = _delimiters(seq_u8, n)
+    prot_start = np.zeros(n, dtype=np.int64)
+    prot_start[1:] = prot_end[:-1] + 1
+    sa, mask = _sort_kmers(
+        seq_u8, prot_start, prot_end, ~sp_filter[prot_sp], prot_hog, k,
+        get_transform(k, alphabet.DIGITS_AA), alphabet.DIGITS_AA_LOOKUP,
+        len(alphabet.DIGITS_AA), np.empty(0, dtype=np.int64), n_chunks,
+    )
+    tr = translated.view(np.uint8)
+
+    def runs(sa, mask):
+        out = []
+        for p, h in zip(sa.tolist(), mask.tolist()):
+            kmer = tr[p : p + k].tobytes()
+            if not out or out[-1][0] != kmer:
+                out.append((kmer, []))
+            out[-1][1].append((p, h))
+        return [(kmer, sorted(x)) for kmer, x in out]
+
+    assert len(sa) == len(exp_sa) > 0
+    assert runs(sa, mask) == runs(exp_sa, exp_mask)
+    # within a k-mer, by position
+    assert all(x == sorted(x) for _, x in runs(sa, mask))

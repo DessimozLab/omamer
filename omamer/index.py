@@ -35,69 +35,6 @@ from .merge_search import cumulate_counts_1fam
 
 # numba kernels of the k-mer table build, at module level so that they are
 # compiled once and cached (NUMBA_CACHE_DIR), not at every build
-@numba.njit(parallel=True, nogil=True, cache=True)
-def _compute_mask_and_filter(
-    sa, sa_mask, sa_filter, k, n, prot2spoff, prot2hogoff, sp_filter
-):
-    """
-    1. compute a mapper between suffixes and HOGs
-    2. simultaneously, compute suffix filter for species and suffixes < k
-    """
-    for i in numba.prange(n):
-        # leverages the sorted protein delimiters at the beggining of the sa to get the suffix offsets by protein
-        s = (sa[i - 1] if i > 0 else -1) + 1
-        e = sa[i] + 1
-        sa_mask[s:e] = prot2hogoff[i]
-        if sp_filter[prot2spoff[i]]:
-            sa_filter[s:e] = True
-        else:
-            sa_filter[(e - k) : e] = True
-
-
-@numba.njit(cache=True)
-def _count_kept_suffixes(sa, sa_filter, lo, hi):
-    n = 0
-    for i in range(lo, hi):
-        if not sa_filter[sa[i]]:
-            n += 1
-    return n
-
-
-@numba.njit(cache=True)
-def _gather_kept_suffixes(sa, sa_filter, sa_mask, lo, hi, out_sa, out_mask, j):
-    for i in range(lo, hi):
-        s = sa[i]
-        if not sa_filter[s]:
-            out_sa[j] = s
-            out_mask[j] = sa_mask[s]
-            j += 1
-
-
-@numba.njit(parallel=True, nogil=True, cache=True)
-def _filter_suffixarray(sa, sa_filter, sa_mask, n_chunks):
-    """
-    the suffixes of sa not in sa_filter, in order, and their HOGs from
-    sa_mask: sa[~sa_filter[sa]] and sa_mask[sa[~sa_filter[sa]]], computed in
-    n_chunks parallel chunks
-    """
-    n_chunks = max(1, n_chunks)
-    n = len(sa)
-    bounds = np.zeros(n_chunks + 1, dtype=np.int64)
-    for c in range(n_chunks + 1):
-        bounds[c] = (n * c) // n_chunks
-    counts = np.zeros(n_chunks + 1, dtype=np.int64)
-    for c in numba.prange(n_chunks):
-        counts[c + 1] = _count_kept_suffixes(sa, sa_filter, bounds[c], bounds[c + 1])
-    offsets = np.cumsum(counts)
-    out_sa = np.empty(offsets[n_chunks], dtype=sa.dtype)
-    out_mask = np.empty(offsets[n_chunks], dtype=sa_mask.dtype)
-    for c in numba.prange(n_chunks):
-        _gather_kept_suffixes(
-            sa, sa_filter, sa_mask, bounds[c], bounds[c + 1], out_sa, out_mask, offsets[c]
-        )
-    return out_sa, out_mask
-
-
 @numba.njit(cache=True)
 def _same_kmer(translated, sa, s, jj, k):
     """
@@ -404,6 +341,193 @@ def _compute_kmer_table(
 
 
 @numba.njit(cache=True)
+def _delimiters(seq_u8, n):
+    """positions of the n protein delimiters (spaces) of the buffer"""
+    out = np.empty(n, dtype=np.int64)
+    j = 0
+    for i in range(len(seq_u8)):
+        if seq_u8[i] == 32:
+            if j == n:
+                raise ValueError("more delimiters than proteins")
+            out[j] = i
+            j += 1
+    if j != n:
+        raise ValueError("fewer delimiters than proteins")
+    return out
+
+
+@numba.njit(cache=True)
+def _count_kmer_buckets(seq_u8, prot_start, prot_end, keep_prot, lo, hi, k, trans, lookup, lo_div, counts):
+    """
+    count the k-mers of the kept proteins lo..hi-1 by bucket (code // lo_div)
+    """
+    for i in range(lo, hi):
+        if not keep_prot[i]:
+            continue
+        for p in range(prot_start[i], prot_end[i] - k + 1):
+            counts[_kmer_code(seq_u8, p, k, trans, lookup) // lo_div] += 1
+
+
+@numba.njit(cache=True)
+def _scatter_kmer_buckets(
+    seq_u8, prot_start, prot_end, keep_prot, prot_hog, lo, hi, k, trans, lookup, lo_div,
+    fill, pos, hogs, low,
+):
+    """
+    write the k-mers of the kept proteins lo..hi-1 into their buckets (from
+    fill, which is advanced): position, HOG and code % lo_div
+    """
+    for i in range(lo, hi):
+        if not keep_prot[i]:
+            continue
+        hog = prot_hog[i]
+        for p in range(prot_start[i], prot_end[i] - k + 1):
+            code = _kmer_code(seq_u8, p, k, trans, lookup)
+            b = code // lo_div
+            j = fill[b]
+            pos[j] = p
+            hogs[j] = hog
+            low[j] = code % lo_div
+            fill[b] = j + 1
+
+
+@numba.njit(cache=True)
+def _sort_kmer_bucket(pos, hogs, low, lo, hi, lo_div):
+    """
+    stable counting sort of pos[lo:hi] and hogs[lo:hi] by low[lo:hi]
+    """
+    n = hi - lo
+    if n < 2:
+        return
+    counts = np.zeros(lo_div + 1, dtype=np.int64)
+    for i in range(lo, hi):
+        counts[low[i] + 1] += 1
+    for c in range(lo_div):
+        counts[c + 1] += counts[c]
+    tmp_pos = np.empty(n, dtype=pos.dtype)
+    tmp_hogs = np.empty(n, dtype=hogs.dtype)
+    for i in range(lo, hi):
+        j = counts[low[i]]
+        tmp_pos[j] = pos[i]
+        tmp_hogs[j] = hogs[i]
+        counts[low[i]] = j + 1
+    for i in range(n):
+        pos[lo + i] = tmp_pos[i]
+        hogs[lo + i] = tmp_hogs[i]
+
+
+@numba.njit(cache=True)
+def _sort_kmer_buckets(pos, hogs, low, bucket_off, buckets, lo_div):
+    for b in buckets:
+        _sort_kmer_bucket(pos, hogs, low, bucket_off[b], bucket_off[b + 1], lo_div)
+
+
+@numba.njit(cache=True)
+def _protein_chunks(prot_end, n_chunks):
+    """bounds of n_chunks chunks of proteins with about the same number of residues"""
+    n = len(prot_end)
+    pbounds = np.zeros(n_chunks + 1, dtype=np.int64)
+    total = prot_end[n - 1] if n > 0 else 0
+    for c in range(1, n_chunks):
+        pbounds[c] = max(pbounds[c - 1], np.searchsorted(prot_end, (total * c) // n_chunks))
+    pbounds[n_chunks] = n
+    return pbounds
+
+
+@numba.njit(cache=True)
+def _bucket_groups(bucket_off, n_groups):
+    """
+    the buckets in n_groups groups of about the same size (largest bucket
+    first, to the smallest group): group offsets and buckets by group
+    """
+    n_buckets = len(bucket_off) - 1
+    sizes = np.empty(n_buckets, dtype=np.int64)
+    for b in range(n_buckets):
+        sizes[b] = bucket_off[b + 1] - bucket_off[b]
+    order = np.argsort(-sizes)
+    group_size = np.zeros(n_groups, dtype=np.int64)
+    group_of = np.empty(n_buckets, dtype=np.int64)
+    group_n = np.zeros(n_groups + 1, dtype=np.int64)
+    for b in order:
+        g = np.argmin(group_size)
+        group_of[b] = g
+        group_size[g] += sizes[b]
+        group_n[g + 1] += 1
+    group_off = np.cumsum(group_n)
+    fill = group_off[:-1].copy()
+    group_buckets = np.empty(n_buckets, dtype=np.int64)
+    for b in range(n_buckets):
+        g = group_of[b]
+        group_buckets[fill[g]] = b
+        fill[g] += 1
+    return group_off, group_buckets
+
+
+@numba.njit(parallel=True, nogil=True, cache=True)
+def _sort_kmers(
+    seq_u8, prot_start, prot_end, keep_prot, prot_hog, k, trans, lookup, n_letters,
+    pos_like, n_chunks,
+):
+    """
+    The positions of the k-mers of the kept proteins (k letters inside the
+    protein), sorted by k-mer code and, within a k-mer, by position; and the
+    HOG of each. This is the suffix array of the buffer, filtered as mkdb
+    filters it, up to the order of the suffixes of each k-mer, which the
+    k-mer table does not depend on.
+
+    Two-level parallel counting sort: the k-mers of chunks of proteins go to
+    buckets of their first letters (stable; 3 letters for k = 6), then each
+    bucket is sorted by the code of the other letters.
+    """
+    n_chunks = max(1, n_chunks)
+    # the first letters make the bucket, the code of the others (< lo_div)
+    # must fit in uint16
+    n_hi_letters = 0
+    while n_letters ** (k - n_hi_letters) > 65535:
+        n_hi_letters += 1
+    lo_div = n_letters ** (k - n_hi_letters)
+    n_buckets = n_letters ** n_hi_letters
+
+    # chunks of proteins with about the same number of residues
+    pbounds = _protein_chunks(prot_end, n_chunks)
+
+    counts = np.zeros((n_chunks, n_buckets), dtype=np.int64)
+    for c in numba.prange(n_chunks):
+        _count_kmer_buckets(
+            seq_u8, prot_start, prot_end, keep_prot, pbounds[c], pbounds[c + 1],
+            k, trans, lookup, lo_div, counts[c],
+        )
+
+    # bucket-major, chunk-minor offsets: the buckets keep the position order
+    fill = np.zeros((n_chunks, n_buckets), dtype=np.int64)
+    bucket_off = np.zeros(n_buckets + 1, dtype=np.int64)
+    off = 0
+    for b in range(n_buckets):
+        bucket_off[b] = off
+        for c in range(n_chunks):
+            fill[c, b] = off
+            off += counts[c, b]
+    bucket_off[n_buckets] = off
+
+    pos = np.empty(off, dtype=pos_like.dtype)
+    hogs = np.empty(off, dtype=prot_hog.dtype)
+    low = np.empty(off, dtype=np.uint16)
+    for c in numba.prange(n_chunks):
+        _scatter_kmer_buckets(
+            seq_u8, prot_start, prot_end, keep_prot, prot_hog, pbounds[c], pbounds[c + 1],
+            k, trans, lookup, lo_div, fill[c], pos, hogs, low,
+        )
+
+    # buckets to groups of about the same size, sorted in parallel
+    group_off, group_buckets = _bucket_groups(bucket_off, 4 * n_chunks)
+    for g in numba.prange(len(group_off) - 1):
+        _sort_kmer_buckets(
+            pos, hogs, low, bucket_off, group_buckets[group_off[g] : group_off[g + 1]], lo_div
+        )
+    return pos, hogs
+
+
+@numba.njit(cache=True)
 def count_family_occurrence(tab, idx, h2f, max_df):
     c = np.zeros(h2f.max() + 1, dtype=np.int64)
     n = 0
@@ -527,34 +651,17 @@ class Index(object):
             # without it the peak memory varied between runs (Vertebrata
             # 36-54 GB)
             gc.collect()
-            # build suffix array with option to translate the sequence buffer first
             translated = self.alphabet.translate(buff)
-            sa = self._build_suffixarray(translated, len(self.db._db_Protein))
-            self._build_kmer_table(buff, sa, translated, modality=modality)
+            self._build_kmer_table(buff, translated, modality=modality)
+            del translated
 
-    @staticmethod
-    def _build_suffixarray(seqs, n):
-        # Build suffix array
-        LOG.debug(" - building suffix array for sequences")
-
-        # libdivsufsort: the same suffix array as SA-IS, about 2x faster;
-        # imported here, otherwise we need it for search-time dependency
-        from pydivsufsort import divsufsort
-
-        buff = seqs.view(np.uint8)
-        if not buff.flags.writeable:
-            buff = buff.copy()
-        sa = divsufsort(buff)
-        sa[:n].sort()  # Sort delimiters by position
-        return sa
-
-    def _build_kmer_table(self, seq_buff, sa, translated=None, modality="seq"):
+    def _build_kmer_table(self, seq_buff, translated=None, modality="seq"):
         """
-        Build the k-mer table from the suffix array of the translated sequence
-        buffer. The k-mer codes are computed from the original sequences, the
-        suffixes of a k-mer are found by comparing the translated ones, as with
-        a reduced alphabet different k-mers of the original sequences belong
-        to the same k-mer.
+        Build the k-mer table of the sequence buffer: the k-mer positions are
+        sorted by k-mer code (_sort_kmers), the codes computed from the original
+        sequences; the positions of a k-mer are found by comparing the
+        translated sequences, as with a reduced alphabet different k-mers of the
+        original sequences belong to the same k-mer.
 
         modality is "seq" (sequences) or "ss" (3Di sequences, stored with the
         prefix SS). The family and HOG probabilities ignore the k-mers found
@@ -579,27 +686,33 @@ class Index(object):
 
             return hog_occ / hog_counts.sum()
 
-        LOG.debug(" - filter suffix array and compute its HOG mask")
+        LOG.debug(" - sort the k-mers and get their HOGs")
         n = len(self.db._db_Protein)
-        sa_mask = np.zeros(sa.shape, dtype=np.uint32)
-        sa_filter = np.zeros(sa.shape, dtype=np.bool_)
-
-        _compute_mask_and_filter(
-            sa,
-            sa_mask,
-            sa_filter,
+        seq_u8 = seq_buff.view(np.uint8)
+        # proteins end with the delimiter (the space)
+        prot_end = _delimiters(seq_u8, n)
+        prot_start = np.zeros(n, dtype=np.int64)
+        prot_start[1:] = prot_end[:-1] + 1
+        keep_prot = ~self.sp_filter[self.db._db_Protein.col("SpeOff")]
+        prot_hog = self.db._db_Protein.col("HOGoff").astype(np.uint32)
+        # positions as int32 when they fit (as in the suffix array before)
+        pos_like = np.empty(
+            0, dtype=np.int32 if len(seq_u8) <= np.iinfo(np.int32).max else np.int64
+        )
+        sa, sa_mask = _sort_kmers(
+            seq_u8,
+            prot_start,
+            prot_end,
+            keep_prot,
+            prot_hog,
             self.k,
-            n,
-            self.db._db_Protein.col("SpeOff"),
-            self.db._db_Protein.col("HOGoff"),
-            self.sp_filter,
+            get_transform(self.k, self.alphabet.DIGITS_AA),
+            self.alphabet.DIGITS_AA_LOOKUP,
+            len(self.alphabet.DIGITS_AA),
+            pos_like,
+            numba.get_num_threads(),
         )
-
-        # filter the sa and reorder the mask according to the filtered sa
-        sa, sa_mask = _filter_suffixarray(
-            sa, sa_filter, sa_mask, 8 * numba.get_num_threads()
-        )
-        del sa_filter
+        del prot_start, prot_end, keep_prot, prot_hog
 
         LOG.debug(" - compute k-mer table")
         table_idx = np.zeros(

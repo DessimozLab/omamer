@@ -982,3 +982,38 @@ def test_read_records(monkeypatch, block_bytes, gap_bytes):
     assert got.dtype == np.dtype("S1")
     assert got.tobytes() == b"".join(records[i] for i in req)
     assert len(database.read_records(buff, [], [])) == 0
+
+
+def test_read_slices_in_worker_processes(tmp_path, monkeypatch):
+    """read_slices and read_records give the same data from worker processes
+    as in this process, in the requested order; table fields are selected
+    and byte-string fields cut (longer values become empty)"""
+    import omamer.database as database
+
+    rng = np.random.default_rng(4)
+    buff = np.frombuffer(bytes(rng.integers(65, 91, 5000).astype(np.uint8)), dtype="S1")
+    rows = np.zeros(300, dtype=[("Id", "S12"), ("Nr", np.uint32), ("Other", np.float64)])
+    rows["Id"] = [b"HOG:%d" % i * (1 + i % 3) for i in range(300)]
+    rows["Nr"] = np.arange(300)
+    fn = str(tmp_path / "data.h5")
+    with tables.open_file(fn, "w") as h:
+        h.create_earray("/", "Buff", obj=buff, chunkshape=(64,), filters=tables.Filters(5, "zlib"))
+        h.create_table("/", "Rows", obj=rows, chunkshape=(16,))
+    ranges = [(int(a), int(a + rng.integers(0, 200))) for a in rng.integers(0, 4800, 25)]
+    monkeypatch.setattr(database, "READ_BLOCK_BYTES", 300)
+    with tables.open_file(fn) as h:
+        for workers in (1, 3):
+            got = list(database.read_slices(h.root.Buff, ranges, workers))
+            assert [g.tobytes() for g in got] == [buff[a:b].tobytes() for a, b in ranges]
+            got = list(database.read_slices(h.root.Rows, [(0, 100), (250, 300), (5, 6)], workers,
+                                            fields=["Id", "Nr"], trim={"Id": 7}))
+            for g, (a, b) in zip(got, [(0, 100), (250, 300), (5, 6)]):
+                assert set(g) == {"Id", "Nr"} and g["Id"].dtype == np.dtype("S7")
+                exp = [x if len(x) <= 7 else b"" for x in rows["Id"][a:b].tolist()]
+                assert g["Id"].tolist() == exp
+                np.testing.assert_array_equal(g["Nr"], rows["Nr"][a:b])
+            offsets = rng.integers(0, 4900, 200)
+            lengths = rng.integers(1, 100, 200)
+            got = database.read_records(h.root.Buff, offsets, lengths, workers)
+            assert got.tobytes() == b"".join(buff[o : o + n].tobytes() for o, n in zip(offsets, lengths))
+

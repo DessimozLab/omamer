@@ -160,11 +160,102 @@ def _median_seq_lengths(hog_parents, cprot_off, cprot_num, cprot_buff, prot_seq_
     return median
 
 
-def read_records(buffer, offsets, lengths):
+# open read-only HDF5 files of a read_slices worker process, by path
+_WORKER_FILES = {}
+
+
+def _select_fields(x, fields, trim):
+    """
+    the given fields of the table rows x (all of x if None), the byte-string
+    fields in trim cut to their width (longer values become empty)
+    """
+    if fields is None:
+        return x
+    cols = {}
+    for f in fields:
+        c = x[f]
+        w = trim.get(f)
+        if w is not None:
+            c = np.where(np.char.str_len(c) <= w, c, b"").astype("S{}".format(w))
+        cols[f] = c
+    return cols
+
+
+def _read_slice_worker(path, node_path, lo, hi, fields, trim):
+    """node[lo:hi] of an HDF5 file, in a worker process of read_slices"""
+    h = _WORKER_FILES.get(path)
+    if h is None:
+        h = _WORKER_FILES[path] = tables.open_file(path, "r")
+    return _select_fields(h.get_node(node_path).read(lo, hi), fields, trim)
+
+
+def read_slices(node, ranges, workers=1, fields=None, trim=None):
+    """
+    Yield node[lo:hi] for each (lo, hi) in ranges, in order (for a table: a
+    dict of the given fields; byte-string fields in trim cut to the given
+    width, longer values become empty). An HDF5 node is read by that many
+    worker processes, each with its own read-only handle of the file: reading
+    is bound by decompression on one CPU, and HDF5 does not run in parallel
+    threads. At most 2 x workers ranges are in flight.
+    """
+    trim = trim or {}
+    if workers <= 1 or not isinstance(node, tables.Leaf) or len(ranges) <= 1:
+        for lo, hi in ranges:
+            if isinstance(node, tables.Leaf):
+                yield _select_fields(node.read(lo, hi), fields, trim)
+            else:
+                yield node[lo:hi]
+        return
+
+    import multiprocessing
+    from concurrent.futures import ProcessPoolExecutor
+
+    path, node_path = node._v_file.filename, node._v_pathname
+    # spawn: the parent runs numba and OpenMP threads, which do not survive
+    # a fork
+    with ProcessPoolExecutor(
+        max_workers=workers, mp_context=multiprocessing.get_context("spawn")
+    ) as pool:
+        pending = []
+        it = iter(ranges)
+        for lo, hi in it:
+            pending.append(pool.submit(_read_slice_worker, path, node_path, lo, hi, fields, trim))
+            if len(pending) >= 2 * workers:
+                break
+        while pending:
+            x = pending.pop(0).result()
+            for lo, hi in it:
+                pending.append(pool.submit(_read_slice_worker, path, node_path, lo, hi, fields, trim))
+                break
+            yield x
+
+
+def _read_blocks(so, sl):
+    """
+    blocks (first, last + 1) of the records sorted by offset (so, lengths
+    sl): about READ_BLOCK_BYTES each, ending where the gap to the next
+    record is larger than READ_GAP_BYTES
+    """
+    # positions after which the gap to the next record is too large to read
+    gap_ends = np.flatnonzero(so[1:] - (so[:-1] + sl[:-1]) > READ_GAP_BYTES) + 1
+    blocks = []
+    i = 0
+    while i < len(so):
+        j = max(i + 1, int(np.searchsorted(so, so[i] + READ_BLOCK_BYTES, "left")))
+        g = np.searchsorted(gap_ends, i, "right")
+        if g < len(gap_ends):
+            j = min(j, int(gap_ends[g]))
+        blocks.append((i, j))
+        i = j
+    return blocks
+
+
+def read_records(buffer, offsets, lengths, workers=1):
     """
     The records buffer[offsets[i] : offsets[i] + lengths[i]], concatenated in
     this order. The records are read in blocks of about READ_BLOCK_BYTES, in
     the order of their offsets; a gap larger than READ_GAP_BYTES ends a block.
+    An HDF5 buffer is read by that many worker processes (read_slices).
     """
     offsets = np.asarray(offsets, dtype=np.int64)
     lengths = np.asarray(lengths, dtype=np.int64)
@@ -175,22 +266,15 @@ def read_records(buffer, offsets, lengths):
     np.cumsum(lengths[:-1], out=dst_start[1:])
     order = np.argsort(offsets, kind="stable")
     so, sl = offsets[order], lengths[order]
-    # positions after which the gap to the next record is too large to read
-    gap_ends = np.flatnonzero(so[1:] - (so[:-1] + sl[:-1]) > READ_GAP_BYTES) + 1
-    i = 0
-    while i < len(so):
-        j = max(i + 1, int(np.searchsorted(so, so[i] + READ_BLOCK_BYTES, "left")))
-        g = np.searchsorted(gap_ends, i, "right")
-        if g < len(gap_ends):
-            j = min(j, int(gap_ends[g]))
-        lo, hi = so[i], int((so[i:j] + sl[i:j]).max())
-        block = np.asarray(buffer[lo:hi])
+    blocks = _read_blocks(so, sl)
+    ranges = [(int(so[i]), int((so[i:j] + sl[i:j]).max())) for i, j in blocks]
+    for (i, j), (lo, _), block in zip(blocks, ranges, read_slices(buffer, ranges, workers)):
+        block = np.asarray(block)
         _gather_records(block, so[i:j] - lo, sl[i:j], dst_start[order[i:j]], out)
-        i = j
     return out
 
 
-def read_3di_records(ss_buffer, offsets, lengths):
+def read_3di_records(ss_buffer, offsets, lengths, workers=1):
     """
     3Di buffer of the records ss_buffer[offsets[i] : offsets[i] + lengths[i]],
     in this order, each normalised as `_normalise_structure_sequence`. The
@@ -204,22 +288,15 @@ def read_3di_records(ss_buffer, offsets, lengths):
     order = np.argsort(offsets, kind="stable")
     so, sl = offsets[order], lengths[order]
     parts, part_starts = [], []
-    # positions after which the gap to the next record is too large to read
-    gap_ends = np.flatnonzero(so[1:] - (so[:-1] + sl[:-1]) > READ_GAP_BYTES) + 1
-    i = 0
+    blocks = _read_blocks(so, sl)
+    ranges = [(int(so[i]), int((so[i:j] + sl[i:j]).max())) for i, j in blocks]
     total = 0
-    while i < len(so):
-        j = max(i + 1, int(np.searchsorted(so, so[i] + READ_BLOCK_BYTES, "left")))
-        g = np.searchsorted(gap_ends, i, "right")
-        if g < len(gap_ends):
-            j = min(j, int(gap_ends[g]))
-        lo, hi = so[i], int((so[i:j] + sl[i:j]).max())
-        block = np.asarray(ss_buffer[lo:hi]).view(np.uint8)
+    for (i, j), (lo, _), block in zip(blocks, ranges, read_slices(ss_buffer, ranges, workers)):
+        block = np.asarray(block).view(np.uint8)
         out, out_start = _normalise_3di_block(block, so[i:j] - lo, sl[i:j], _SANITISE_TABLE)
         parts.append(out)
         part_starts.append(out_start[:-1] + total)
         total += len(out)
-        i = j
     sorted_out = np.concatenate(parts)
     sorted_start = np.concatenate(part_starts)
     sorted_len = np.diff(np.append(sorted_start, total))
@@ -1803,15 +1880,17 @@ class DatabaseFromOMABrowser(DatabaseFromOMA):
         # with a binary search instead of one Python iteration per entry
         # (26.5 M for LUCA); np.isin would sort them again for every species
         sel_oma_hogs = np.sort(np.array(list(oma_hog2hog)))
+        # the OmaHOG column is read cut to the longest selected id (to move
+        # less data from the reader processes): a longer id becomes empty, which
+        # is never selected
+        assert b"" not in oma_hog2hog
+        hog_id_width = sel_oma_hogs.dtype.itemsize
         prot_dtype = prot_tab.dtype
         id_off = 0
 
-        for r in tqdm(
-            genome_tab,
-            disable=is_progress_disabled(),
-            mininterval=1,
-            desc="Parsing genomes",
-        ):
+        # the genomes in scope, in the order of the genome table
+        genomes = []
+        for r in genome_tab:
             sp = r["SciName"]
             sp_code = r["UniProtSpeciesCode"]
 
@@ -1820,53 +1899,67 @@ class DatabaseFromOMABrowser(DatabaseFromOMA):
 
             # filter if species outside root-taxon
             if sp in species:
-                sp_off = sp2sp_off[sp]
-
-                # the entries of the species
                 entry_off = int(r["EntryOff"])
-                entry_end = entry_off + int(r["TotEntries"])
-                sp_ent_tab = ent_tab.read(entry_off, entry_end)
-                oma_hogs = sp_ent_tab["OmaHOG"]
+                genomes.append((sp, sp_code, entry_off, entry_off + int(r["TotEntries"])))
 
-                # select proteins that are members of selected OMA HOGs
-                pos = np.searchsorted(sel_oma_hogs, oma_hogs)
-                pos[pos == len(sel_oma_hogs)] = 0
-                keep = np.flatnonzero(sel_oma_hogs[pos] == oma_hogs)
-                if len(keep) > 0:
-                    nrs = sp_ent_tab["EntryNr"][keep]
-                    seq_offs = sp_ent_tab["SeqBufferOffset"][keep].astype(np.int64)
-                    seq_lens = sp_ent_tab["SeqBufferLength"][keep].astype(np.int64)
+        # their entries, read in parallel processes
+        workers = numba.get_num_threads()
+        entries = read_slices(
+            ent_tab,
+            [(lo, hi) for _, _, lo, hi in genomes],
+            workers,
+            fields=["OmaHOG", "EntryNr", "SeqBufferOffset", "SeqBufferLength"],
+            trim={"OmaHOG": hog_id_width},
+        )
+        for (sp, sp_code, entry_off, _), sp_ent_tab in tqdm(
+            zip(genomes, entries),
+            total=len(genomes),
+            disable=is_progress_disabled(),
+            mininterval=1,
+            desc="Parsing genomes",
+        ):
+            sp_off = sp2sp_off[sp]
+            oma_hogs = sp_ent_tab["OmaHOG"]
 
-                    # sequences with their terminator, read after the loop
-                    seq_offsets.append(seq_offs)
-                    seq_lengths.append(seq_lens)
+            # select proteins that are members of selected OMA HOGs
+            pos = np.searchsorted(sel_oma_hogs, oma_hogs)
+            pos[pos == len(sel_oma_hogs)] = 0
+            keep = np.flatnonzero(sel_oma_hogs[pos] == oma_hogs)
+            if len(keep) > 0:
+                nrs = sp_ent_tab["EntryNr"][keep]
+                seq_offs = sp_ent_tab["SeqBufferOffset"][keep].astype(np.int64)
+                seq_lens = sp_ent_tab["SeqBufferLength"][keep].astype(np.int64)
 
-                    # protein rows and ids
-                    oma_ids = [
-                        b"%s%05d" % (sp_code, nr - entry_off) for nr in nrs.tolist()
-                    ]
-                    id_lens = np.array([len(x) for x in oma_ids], dtype=np.int64)
-                    rows = np.zeros(len(keep), dtype=prot_dtype)
-                    rows["IDBufferOff"][0] = id_off
-                    np.cumsum(id_lens[:-1], out=rows["IDBufferOff"][1:])
-                    rows["IDBufferOff"][1:] += id_off
-                    rows["IDLen"] = id_lens
-                    rows["SpeOff"] = sp_off
-                    rows["SeqLen"] = seq_lens - 1
-                    prot_tab.append(rows)
-                    prot_id_buff.append(
-                        np.frombuffer(b"".join(oma_ids), dtype=tables.StringAtom(1))
-                    )
-                    id_off += int(id_lens.sum())
-                    entry_nrs.extend(nrs.tolist())
+                # sequences with their terminator, read after the loop
+                seq_offsets.append(seq_offs)
+                seq_lengths.append(seq_lens)
 
-                    # track hog and family
-                    for oma_hog in oma_hogs[keep].tolist():
-                        hog2protoffs[oma_hog2hog[oma_hog]].add(prot_off)
-                        prot_off += 1
+                # protein rows and ids
+                oma_ids = [
+                    b"%s%05d" % (sp_code, nr - entry_off) for nr in nrs.tolist()
+                ]
+                id_lens = np.array([len(x) for x in oma_ids], dtype=np.int64)
+                rows = np.zeros(len(keep), dtype=prot_dtype)
+                rows["IDBufferOff"][0] = id_off
+                np.cumsum(id_lens[:-1], out=rows["IDBufferOff"][1:])
+                rows["IDBufferOff"][1:] += id_off
+                rows["IDLen"] = id_lens
+                rows["SpeOff"] = sp_off
+                rows["SeqLen"] = seq_lens - 1
+                prot_tab.append(rows)
+                prot_id_buff.append(
+                    np.frombuffer(b"".join(oma_ids), dtype=tables.StringAtom(1))
+                )
+                id_off += int(id_lens.sum())
+                entry_nrs.extend(nrs.tolist())
 
-                # store species info
-                sp_rows[sp2sp_off[sp]] = (sp, 0)
+                # track hog and family
+                for oma_hog in oma_hogs[keep].tolist():
+                    hog2protoffs[oma_hog2hog[oma_hog]].add(prot_off)
+                    prot_off += 1
+
+            # store species info
+            sp_rows[sp2sp_off[sp]] = (sp, 0)
 
         # fill species and protein tables
         sp_tab = self.db.create_table(
@@ -1879,8 +1972,12 @@ class DatabaseFromOMABrowser(DatabaseFromOMA):
 
         # the sequences, read in blocks of the OMA sequence buffer instead of
         # the whole buffer (12 GB) or one read per protein
+        LOG.debug(" - read the sequences of the selected proteins")
         seq_buff = read_records(
-            oma_seq_buffer, np.concatenate(seq_offsets), np.concatenate(seq_lengths)
+            oma_seq_buffer,
+            np.concatenate(seq_offsets),
+            np.concatenate(seq_lengths),
+            workers,
         )
 
         # cleanup, ensure gc
@@ -1921,7 +2018,9 @@ class DatabaseFromOMABrowser(DatabaseFromOMA):
                 )
             )
 
-        return read_3di_records(ss_buffer, offsets[pos], lengths[pos])
+        return read_3di_records(
+            ss_buffer, offsets[pos], lengths[pos], numba.get_num_threads()
+        )
 
     def add_taxid_col(self, h5file):
         """

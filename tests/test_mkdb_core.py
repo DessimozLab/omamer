@@ -693,6 +693,7 @@ def test_mkdb_kernels_are_cached():
         index._kmer_table_chunk, index._compact_table_buff, index._fill_table_idx_gaps,
         index._kmer_code, index._shift_offsets, database._median_seq_lengths,
         index._compute_kmer_table, index.count_family_occurrence, index.cumulate_counts_nfams,
+        index._cumulate_counts_fam,
         hierarchy.get_lca_off, hierarchy.get_root_leaf_offsets,
         database._kept_3di_length, database._normalise_3di_block, database._gather_records,
     ]
@@ -1040,3 +1041,38 @@ def test_sort_kmers_matches_filtered_suffixarray(n_letters, n_chunks):
     assert runs(sa, mask) == runs(exp_sa, exp_mask)
     # within a k-mer, by position
     assert all(x == sorted(x) for _, x in runs(sa, mask))
+
+
+@pytest.mark.parametrize("seed", range(3))
+def test_cumulate_counts_nfams_matches_reference(seed):
+    """
+    the HOG counts cumulated with a scratch array per family are those of
+    the previous version (merge_search.cumulate_counts_1fam on all HOGs), on
+    families laid out by level as mkdb stores them
+    """
+    from _kmer_reference import cumulate_counts_nfams as reference
+
+    from omamer.index import cumulate_counts_nfams
+
+    rng = np.random.default_rng(seed)
+    parents, level_offsets, fam_level_off, fam_level_num = [], [0], [], []
+    for f in range(60):
+        fam_level_off.append(len(level_offsets) - 1)
+        prev = []
+        n_levels = rng.integers(1, 5)
+        for lv in range(n_levels):
+            cur = list(range(len(parents), len(parents) + (1 if lv == 0 else rng.integers(1, 5))))
+            parents += [-1 if lv == 0 else int(rng.choice(prev)) for _ in cur]
+            level_offsets.append(len(parents))
+            prev = cur
+        fam_level_num.append(n_levels)
+    level_offsets.append(level_offsets[-1])
+    parents = np.array(parents, dtype=np.int32)
+    counts = rng.integers(0, 1000, len(parents)).astype(np.uint64)
+    args = (
+        counts, np.array(fam_level_off, dtype=np.uint32), np.array(fam_level_num, dtype=np.uint32),
+        np.array(level_offsets, dtype=np.uint32), parents,
+    )
+    expected = reference(*args)
+    np.testing.assert_array_equal(cumulate_counts_nfams(*args), expected)
+    assert np.any(expected != counts)

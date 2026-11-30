@@ -30,7 +30,6 @@ import numpy as np
 from ._utils import LOG
 from .alphabets import Alphabet, get_transform
 from .hierarchy import get_leaves
-from .merge_search import cumulate_counts_1fam
 
 
 # numba kernels of the k-mer table build, at module level so that they are
@@ -535,10 +534,42 @@ def count_family_occurrence(tab, idx, h2f, max_df):
         df = np.int64(idx[i + 1]) - np.int64(idx[i])
         if max_df != 0 and df > max_df:
             continue
-        hogs = tab[idx[i] : idx[i + 1]]
-        c[h2f[hogs]] += df
+        # the LCA HOGs of a k-mer are in different families
+        for j in range(idx[i], idx[i + 1]):
+            c[h2f[tab[j]]] += df
         n += df
     return c, n
+
+
+@numba.njit(cache=True)
+def _cumulate_counts_fam(hog_cum_counts, fam_level_offsets, hog2parent):
+    """
+    merge_search.cumulate_counts_1fam on the full HOG arrays, with a scratch
+    array for the HOGs of the family only (fam_level_offsets[0] to
+    fam_level_offsets[-2]): the original zeroes one of the size of all HOGs
+    per family, which is quadratic in the database size (LUCA: ~20 MB per
+    family, ~1 M families)
+    """
+    n_levels = fam_level_offsets.size - 2
+    if n_levels <= 0:
+        return
+    lo = fam_level_offsets[0]
+    best = np.zeros(fam_level_offsets[n_levels] - lo, dtype=np.uint32)
+
+    # iterate over the levels backward
+    for i in range(n_levels):
+        a = fam_level_offsets[n_levels - 1 - i]
+        b = fam_level_offsets[n_levels - i]
+
+        # when reaching level, sum all hog counts with their best child count
+        for j in range(a, b):
+            hog_cum_counts[j] += best[j - lo]
+
+        # update the best child count of the parents of the current hogs
+        for j in range(a, b):
+            parent_off = hog2parent[j]
+            if parent_off != -1:
+                best[parent_off - lo] = max(best[parent_off - lo], hog_cum_counts[j])
 
 
 @numba.njit(parallel=True, nogil=True, cache=True)
@@ -550,8 +581,7 @@ def cumulate_counts_nfams(
     for i in numba.prange(len(fam_level_off)):
         s = fam_level_off[i]
         e = np.int32(s + fam_level_num[i] + 2)
-        fam_level_offsets = level_arr[s:e]
-        cumulate_counts_1fam(hog_cum_counts, fam_level_offsets, hog2parent)
+        _cumulate_counts_fam(hog_cum_counts, level_arr[s:e], hog2parent)
 
     return hog_cum_counts
 

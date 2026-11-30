@@ -10,6 +10,7 @@ import numpy as np
 
 from omamer.alphabets import get_transform
 from omamer.hierarchy import get_lca_off
+from omamer.merge_search import cumulate_counts_1fam
 
 
 @numba.njit
@@ -170,3 +171,18 @@ def _compute_mask_and_filter(
             sa_filter[(e - k) : e] = True
 
 
+
+
+@numba.njit(parallel=True)
+def cumulate_counts_nfams(
+    hog_counts, fam_level_off, fam_level_num, level_arr, hog2parent
+):
+    hog_cum_counts = hog_counts.copy()
+
+    for i in numba.prange(len(fam_level_off)):
+        s = fam_level_off[i]
+        e = np.int32(s + fam_level_num[i] + 2)
+        fam_level_offsets = level_arr[s:e]
+        cumulate_counts_1fam(hog_cum_counts, fam_level_offsets, hog2parent)
+
+    return hog_cum_counts

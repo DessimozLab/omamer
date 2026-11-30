@@ -53,6 +53,50 @@ def _compute_mask_and_filter(
 
 
 @numba.njit(cache=True)
+def _count_kept_suffixes(sa, sa_filter, lo, hi):
+    n = 0
+    for i in range(lo, hi):
+        if not sa_filter[sa[i]]:
+            n += 1
+    return n
+
+
+@numba.njit(cache=True)
+def _gather_kept_suffixes(sa, sa_filter, sa_mask, lo, hi, out_sa, out_mask, j):
+    for i in range(lo, hi):
+        s = sa[i]
+        if not sa_filter[s]:
+            out_sa[j] = s
+            out_mask[j] = sa_mask[s]
+            j += 1
+
+
+@numba.njit(parallel=True, nogil=True, cache=True)
+def _filter_suffixarray(sa, sa_filter, sa_mask, n_chunks):
+    """
+    the suffixes of sa not in sa_filter, in order, and their HOGs from
+    sa_mask: sa[~sa_filter[sa]] and sa_mask[sa[~sa_filter[sa]]], computed in
+    n_chunks parallel chunks
+    """
+    n_chunks = max(1, n_chunks)
+    n = len(sa)
+    bounds = np.zeros(n_chunks + 1, dtype=np.int64)
+    for c in range(n_chunks + 1):
+        bounds[c] = (n * c) // n_chunks
+    counts = np.zeros(n_chunks + 1, dtype=np.int64)
+    for c in numba.prange(n_chunks):
+        counts[c + 1] = _count_kept_suffixes(sa, sa_filter, bounds[c], bounds[c + 1])
+    offsets = np.cumsum(counts)
+    out_sa = np.empty(offsets[n_chunks], dtype=sa.dtype)
+    out_mask = np.empty(offsets[n_chunks], dtype=sa_mask.dtype)
+    for c in numba.prange(n_chunks):
+        _gather_kept_suffixes(
+            sa, sa_filter, sa_mask, bounds[c], bounds[c + 1], out_sa, out_mask, offsets[c]
+        )
+    return out_sa, out_mask
+
+
+@numba.njit(cache=True)
 def _same_kmer(translated, sa, s, jj, k):
     """
     whether the suffix sa[jj] starts with the k letters at translated[s]
@@ -543,11 +587,11 @@ class Index(object):
             self.sp_filter,
         )
 
-        # before filtering the sa, reorder and reverse the suffix filter
-        sa = sa[~sa_filter[sa]]
-
-        # filter and reorder the mask according to this filtered sa
-        sa_mask = sa_mask[sa]
+        # filter the sa and reorder the mask according to the filtered sa
+        sa, sa_mask = _filter_suffixarray(
+            sa, sa_filter, sa_mask, 8 * numba.get_num_threads()
+        )
+        del sa_filter
 
         LOG.debug(" - compute k-mer table")
         table_idx = np.zeros(

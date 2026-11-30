@@ -690,6 +690,7 @@ def test_mkdb_kernels_are_cached():
         index._kmer_chunk_bounds, index._hog_depths, index._lca2, index._kmer_lca_hogs,
         index._kmer_table_chunk, index._compact_table_buff, index._fill_table_idx_gaps,
         index._kmer_code, index._shift_offsets, database._median_seq_lengths,
+        index._count_kept_suffixes, index._gather_kept_suffixes, index._filter_suffixarray,
         index._compute_kmer_table, index.count_family_occurrence, index.cumulate_counts_nfams,
         hierarchy.get_lca_off, hierarchy.get_root_leaf_offsets,
         database._kept_3di_length, database._normalise_3di_block, database._gather_records,
@@ -944,3 +945,20 @@ def test_median_seq_lengths(seed):
     np.testing.assert_array_equal(got, expected)
     # HOGs without members (0) and many different medians
     assert np.any(expected == 0) and len(set(expected)) > 10
+
+
+@pytest.mark.parametrize("n_chunks", [1, 2, 7, 1000])
+def test_filter_suffixarray(n_chunks):
+    """the parallel filter gives sa[~sa_filter[sa]] and sa_mask[that]"""
+    from omamer.index import _filter_suffixarray
+
+    rng = np.random.default_rng(n_chunks)
+    sa = rng.permutation(500).astype(np.int64)
+    sa_filter = rng.random(500) < 0.3
+    sa_mask = rng.integers(50, size=500).astype(np.uint32)
+    got_sa, got_mask = _filter_suffixarray(sa, sa_filter, sa_mask, n_chunks)
+    expected = sa[~sa_filter[sa]]
+    np.testing.assert_array_equal(got_sa, expected)
+    np.testing.assert_array_equal(got_mask, sa_mask[expected])
+    assert got_sa.dtype == sa.dtype and got_mask.dtype == sa_mask.dtype
+

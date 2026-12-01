@@ -26,10 +26,17 @@ import gc
 from property_manager import lazy_property
 import numba
 import numpy as np
+import tables
 
 from ._utils import LOG
 from .alphabets import Alphabet, get_transform
 from .hierarchy import get_leaves
+
+
+# elements per chunk of the k-mer table arrays: blosc splits a chunk among
+# its threads, and the default chunks (128K elements) are too small for that.
+# Search reads the arrays whole.
+INDEX_CHUNK_ELEMENTS = 1 << 22
 
 
 # numba kernels of the k-mer table build, at module level so that they are
@@ -564,6 +571,14 @@ class Index(object):
         idx._f_setattr("alphabet_n", self.alphabet.n)
         idx._f_setattr("hidden_taxa", self.hidden_taxa)
 
+        # (MAX_BLOSC_THREADS applies only to files opened later)
+        blosc_threads = tables.set_blosc_max_threads(numba.get_num_threads())
+        try:
+            self._build_kmer_tables(seq_buff, ss_buff)
+        finally:
+            tables.set_blosc_max_threads(blosc_threads)
+
+    def _build_kmer_tables(self, seq_buff, ss_buff):
         for modality, buff in (("seq", seq_buff), ("ss", ss_buff)):
             if buff is None:
                 continue
@@ -652,12 +667,14 @@ class Index(object):
         min_distinct = self.min_distinct.get(modality)
         if min_distinct is not None:
             idx._f_setattr("{}_kmer_min_distinct".format(modality), int(min_distinct))
-        self.db.db.create_carray(
-            idx, prefix + "TableIndex", obj=table_idx, filters=self.db._compr
-        )
-        self.db.db.create_carray(
-            idx, prefix + "TableBuffer", obj=table_buff, filters=self.db._compr
-        )
+        for name, arr in (("TableIndex", table_idx), ("TableBuffer", table_buff)):
+            self.db.db.create_carray(
+                idx,
+                prefix + name,
+                obj=arr,
+                filters=self.db._compr,
+                chunkshape=(min(len(arr), INDEX_CHUNK_ELEMENTS),) if len(arr) else None,
+            )
 
         # compute the family / hog probability estimates, assuming binomial distns
         fam_prob = estimate_family_prob(table_buff, table_idx, h2f, max_df)

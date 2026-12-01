@@ -3,9 +3,12 @@
 
 ## Unreleased
 
-### Changed
-
 - pandas 3 is supported; the `pandas<3` upper bound is removed
+
+### Fixed
+
+- Opening a database built with OMAmer <= 0.2.3 throws an error
+
 
 ## Version 2.2.0
 

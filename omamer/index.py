@@ -35,58 +35,6 @@ from .hierarchy import get_leaves
 # numba kernels of the k-mer table build, at module level so that they are
 # compiled once and cached (NUMBA_CACHE_DIR), not at every build
 @numba.njit(cache=True)
-def _same_kmer(translated, sa, s, jj, k):
-    """
-    whether the suffix sa[jj] starts with the k letters at translated[s]
-    """
-    t = sa[jj]
-    for i in range(k):
-        if translated[s + i] != translated[t + i]:
-            return False
-    return True
-
-
-@numba.njit(cache=True)
-def _kmer_run_end(sa, translated, ii, hi, k):
-    """
-    end of the run of suffixes in sa[ii:hi] with the translated k-mer of sa[ii]
-    """
-    s = sa[ii]
-    # first in windows of 50s
-    # THIS MAY NEED TO BE INCREASED OVER TIME AND IS OPTIMISED FOR THE LUCA DB
-    jj = min(ii + 50, hi)
-    while (jj < hi) and _same_kmer(translated, sa, s, jj, k):
-        jj = min(jj + 50, hi)
-
-    # then, refine with binary search
-    lo = max(ii, (jj - 50) + 1)
-    while lo < jj:
-        m = (lo + jj) // 2
-        if _same_kmer(translated, sa, s, m, k):
-            lo = m + 1
-        else:
-            jj = m
-    return lo
-
-
-@numba.njit(cache=True)
-def _kmer_chunk_bounds(sa, translated, k, n_chunks):
-    """
-    split sa in n_chunks chunks of about equal size, moving each cut forward
-    to the end of the k-mer run it falls in, so that no run is split
-    """
-    n = len(sa)
-    bounds = np.zeros(n_chunks + 1, dtype=np.int64)
-    for c in range(1, n_chunks):
-        cut = max(bounds[c - 1], (n * c) // n_chunks)
-        if 0 < cut < n:
-            cut = _kmer_run_end(sa, translated, cut - 1, n, k)
-        bounds[c] = cut
-    bounds[n_chunks] = n
-    return bounds
-
-
-@numba.njit(cache=True)
 def _hog_depths(hog_parents):
     """
     depth of every HOG below its root-HOG (root-HOG: 0)
@@ -168,81 +116,52 @@ def _kmer_code(seq_u8, s, k, trans, DIGITS_AA_LOOKUP):
 
 
 @numba.njit(cache=True)
-def _shift_offsets(table_idx, lo, hi, empty, shift):
-    for i in range(lo, hi):
-        if table_idx[i] != empty:
-            table_idx[i] += shift
-
-
-@numba.njit(cache=True)
 def _kmer_table_chunk(
-    sa,
-    seq_u8,
-    tr_u8,
-    sa_mask,
-    hog_fams,
-    hog_parents,
-    hog_depth,
-    n_fams,
-    table_idx,
-    table_buff,
-    counts,
-    codes,
-    lo,
-    hi,
-    k,
-    trans,
-    DIGITS_AA_LOOKUP,
-    max_df,
+    hogs, code_off, hog_fams, hog_parents, hog_depth, n_fams, table_idx, counts, c_lo, c_hi, max_df
 ):
     """
-    k-mers of sa[lo:hi]: their LCA HOGs are written to table_buff from lo
-    on, the offset of each k-mer relative to lo to table_idx at its code, and
-    they are counted in counts. The codes of the first and last k-mer go to
-    codes. Returns the number of LCA HOGs.
+    k-mers of the codes c_lo..c_hi-1 (code c: hogs[code_off[c]:code_off[c + 1]]):
+    their LCA HOGs are written in place into hogs from code_off[c_lo] on (a
+    k-mer has at most as many LCA HOGs as positions, so the writes never pass
+    the reads), the offset of each code relative to code_off[c_lo] to
+    table_idx, and the k-mers are counted in counts. Returns the number of LCA
+    HOGs.
     """
     hog_seen = np.zeros(len(hog_parents), dtype=np.int64)
     fam_seen = np.zeros(n_fams, dtype=np.int64)
     fam_lca = np.zeros(n_fams, dtype=np.int64)
-    ii = lo
+    start = code_off[c_lo]
+    w = start
     stamp = 0
-    ii_buff = lo
-    while ii < hi:
+    for code in range(c_lo, c_hi):
+        table_idx[code] = w - start
+        ii = code_off[code]
+        jj = code_off[code + 1]
+        if ii == jj:
+            continue
         stamp += 1
-        ## compute the k-mer code from the original sequences
-        kk1 = _kmer_code(seq_u8, sa[ii], k, trans, DIGITS_AA_LOOKUP)
-
-        ## find the end of the k-mer run, compared in translated form
-        jj = _kmer_run_end(sa, tr_u8, ii, hi, k)
-
         ## LCA HOGs containing the k-mer, written in place
         nr_lca = _kmer_lca_hogs(
-            sa_mask, ii, jj, hog_fams, hog_parents, hog_depth,
-            hog_seen, fam_seen, fam_lca, stamp, table_buff[ii_buff:],
+            hogs, ii, jj, hog_fams, hog_parents, hog_depth,
+            hog_seen, fam_seen, fam_lca, stamp, hogs[w:],
         )
 
         ## count the k-mer for its LCA HOGs, without the k-mers above the
         ## document-frequency cap
         if max_df == 0 or nr_lca <= max_df:
-            for i in range(ii_buff, ii_buff + nr_lca):
-                counts[table_buff[i]] += 1
-
-        table_idx[kk1] = ii_buff - lo
-        if ii == lo:
-            codes[0] = kk1
-        codes[1] = kk1
-        ii_buff += nr_lca
-        ii = jj
-    return ii_buff - lo
+            for i in range(w, w + nr_lca):
+                counts[hogs[i]] += 1
+        w += nr_lca
+    return w - start
 
 
 @numba.njit(cache=True)
-def _compact_table_buff(table_buff, bounds, buff_len, buff_off):
+def _compact_table_buff(table_buff, src, buff_len, buff_off):
     """
-    move the chunk regions of table_buff to the left, in order
+    move the chunk regions of table_buff (from src) to the left, in order
     """
     for c in range(len(buff_len)):
-        s = bounds[c]
+        s = src[c]
         d = buff_off[c]
         if s != d:
             for i in range(buff_len[c]):
@@ -250,88 +169,61 @@ def _compact_table_buff(table_buff, bounds, buff_len, buff_off):
 
 
 @numba.njit(cache=True)
-def _fill_table_idx_gaps(table_idx, empty, end):
-    """
-    codes without k-mer (empty) point to the next k-mer, or to the end
-    """
-    nxt = end
-    for i in range(len(table_idx) - 1, -1, -1):
-        if table_idx[i] == empty:
-            table_idx[i] = nxt
-        else:
-            nxt = table_idx[i]
+def _shift_offsets(table_idx, lo, hi, shift):
+    for i in range(lo, hi):
+        table_idx[i] += shift
 
 
 @numba.njit(parallel=True, nogil=True, cache=True)
-def _compute_kmer_table(
-    sa,
-    seq_buff,
-    translated,
-    sa_mask,
-    hog_fams,
-    hog_parents,
-    table_idx,
-    table_buff,
-    hog_kmer_counts,
-    k,
-    DIGITS_AA,
-    DIGITS_AA_LOOKUP,
-    max_df,
-    n_chunks,
-):
+def _compute_kmer_table(hogs, code_off, hog_fams, hog_parents, table_idx, hog_kmer_counts, max_df, n_chunks):
     """
-    For every k-mer (run of suffixes with the same translated k-mer in sa),
-    store the LCA HOG of each family containing it in table_buff, its buffer
-    offset in table_idx at its code, and count it for its LCA HOGs unless it
-    is in more families than max_df (0: no cap). The codes without k-mer
-    point to the next k-mer.
+    For every k-mer (code c: the HOGs hogs[code_off[c]:code_off[c + 1]] of its
+    positions, from _sort_kmers), store the LCA HOG of each family containing
+    it, in family order, and count it for its LCA HOGs unless it is in more
+    families than max_df (0: no cap). The LCA HOGs are written in place: the
+    table buffer is hogs[:n], n returned. table_idx[c] is the buffer offset of
+    code c; codes without k-mer point to the next k-mer, the last entry to n.
 
-    The sa is cut in n_chunks chunks on k-mer boundaries, processed in
-    parallel; each chunk writes into its own region of table_buff (a k-mer
-    has at most as many LCA HOGs as suffixes) and its offsets relative to that
-    region into table_idx (the codes of a chunk are its own). Then the regions
-    are compacted and the offsets shifted. The output does not depend on
-    n_chunks.
+    The codes are cut in n_chunks ranges of about as many positions,
+    processed in parallel; each chunk writes its LCA HOGs from its first
+    position on and its offsets relative to it. Then the regions are compacted
+    and the offsets shifted. The output does not depend on n_chunks.
 
     The loops are in serial helpers: in a parallel function, numba turns
     array expressions and slice assignments into parallel regions of their
     own, which is slow when done per k-mer.
     """
     n_chunks = max(1, n_chunks)
-    seq_u8 = seq_buff.view(np.uint8)
-    tr_u8 = translated.view(np.uint8)
-    bounds = _kmer_chunk_bounds(sa, tr_u8, k, n_chunks)
-    trans = get_transform(k, DIGITS_AA)
+    n_codes = len(code_off) - 1
+    n = code_off[n_codes]
+    bounds = np.zeros(n_chunks + 1, dtype=np.int64)
+    for c in range(1, n_chunks):
+        bounds[c] = max(bounds[c - 1], np.searchsorted(code_off, (n * c) // n_chunks))
+    bounds[n_chunks] = n_codes
     hog_depth = _hog_depths(hog_parents)
     n_hogs = len(hog_parents)
     n_fams = hog_fams.max() + 1 if n_hogs > 0 else 0
 
-    empty = np.uint32(0xFFFFFFFF)
-    for i in range(len(table_idx)):
-        table_idx[i] = empty
     buff_len = np.zeros(n_chunks, dtype=np.int64)
-    chunk_codes = np.zeros((n_chunks, 2), dtype=np.int64)
+    src = np.zeros(n_chunks, dtype=np.int64)
     # a HOG is counted at most once per k-mer, so uint32 is enough
     chunk_counts = np.zeros((n_chunks, n_hogs), dtype=np.uint32)
 
     for c in numba.prange(n_chunks):
+        src[c] = code_off[bounds[c]]
         buff_len[c] = _kmer_table_chunk(
-            sa, seq_u8, tr_u8, sa_mask, hog_fams, hog_parents, hog_depth, n_fams,
-            table_idx, table_buff, chunk_counts[c], chunk_codes[c],
-            bounds[c], bounds[c + 1], k, trans, DIGITS_AA_LOOKUP, max_df,
+            hogs, code_off, hog_fams, hog_parents, hog_depth, n_fams,
+            table_idx, chunk_counts[c], bounds[c], bounds[c + 1], max_df,
         )
 
     buff_off = np.zeros(n_chunks + 1, dtype=np.int64)
     buff_off[1:] = np.cumsum(buff_len)
-    _compact_table_buff(table_buff, bounds, buff_len, buff_off)
+    _compact_table_buff(hogs, src, buff_len, buff_off)
 
     # shift the offsets of every chunk to its compacted region
     for c in numba.prange(n_chunks):
-        if bounds[c + 1] > bounds[c]:
-            _shift_offsets(
-                table_idx, chunk_codes[c, 0], chunk_codes[c, 1] + 1, empty, buff_off[c]
-            )
-    _fill_table_idx_gaps(table_idx, empty, buff_off[n_chunks])
+        _shift_offsets(table_idx, bounds[c], bounds[c + 1], buff_off[c])
+    table_idx[n_codes] = buff_off[n_chunks]
 
     for h in numba.prange(n_hogs):
         for c in range(n_chunks):
@@ -370,11 +262,11 @@ def _count_kmer_buckets(seq_u8, prot_start, prot_end, keep_prot, lo, hi, k, tran
 @numba.njit(cache=True)
 def _scatter_kmer_buckets(
     seq_u8, prot_start, prot_end, keep_prot, prot_hog, lo, hi, k, trans, lookup, lo_div,
-    fill, pos, hogs, low,
+    fill, hogs, low,
 ):
     """
     write the k-mers of the kept proteins lo..hi-1 into their buckets (from
-    fill, which is advanced): position, HOG and code % lo_div
+    fill, which is advanced): HOG and code % lo_div
     """
     for i in range(lo, hi):
         if not keep_prot[i]:
@@ -384,41 +276,39 @@ def _scatter_kmer_buckets(
             code = _kmer_code(seq_u8, p, k, trans, lookup)
             b = code // lo_div
             j = fill[b]
-            pos[j] = p
             hogs[j] = hog
             low[j] = code % lo_div
             fill[b] = j + 1
 
 
 @numba.njit(cache=True)
-def _sort_kmer_bucket(pos, hogs, low, lo, hi, lo_div):
+def _sort_kmer_bucket(hogs, low, code_off, b, lo, hi, lo_div):
     """
-    stable counting sort of pos[lo:hi] and hogs[lo:hi] by low[lo:hi]
+    stable counting sort of hogs[lo:hi] (bucket b) by low[lo:hi]; the offset
+    of each code of the bucket to code_off
     """
-    n = hi - lo
-    if n < 2:
-        return
     counts = np.zeros(lo_div + 1, dtype=np.int64)
     for i in range(lo, hi):
         counts[low[i] + 1] += 1
     for c in range(lo_div):
         counts[c + 1] += counts[c]
-    tmp_pos = np.empty(n, dtype=pos.dtype)
-    tmp_hogs = np.empty(n, dtype=hogs.dtype)
+    for c in range(lo_div):
+        code_off[b * lo_div + c] = lo + counts[c]
+    if hi - lo < 2:
+        return
+    tmp = np.empty(hi - lo, dtype=hogs.dtype)
     for i in range(lo, hi):
         j = counts[low[i]]
-        tmp_pos[j] = pos[i]
-        tmp_hogs[j] = hogs[i]
+        tmp[j] = hogs[i]
         counts[low[i]] = j + 1
-    for i in range(n):
-        pos[lo + i] = tmp_pos[i]
-        hogs[lo + i] = tmp_hogs[i]
+    for i in range(hi - lo):
+        hogs[lo + i] = tmp[i]
 
 
 @numba.njit(cache=True)
-def _sort_kmer_buckets(pos, hogs, low, bucket_off, buckets, lo_div):
+def _sort_kmer_buckets(hogs, low, code_off, bucket_off, buckets, lo_div):
     for b in buckets:
-        _sort_kmer_bucket(pos, hogs, low, bucket_off[b], bucket_off[b + 1], lo_div)
+        _sort_kmer_bucket(hogs, low, code_off, b, bucket_off[b], bucket_off[b + 1], lo_div)
 
 
 @numba.njit(cache=True)
@@ -464,15 +354,16 @@ def _bucket_groups(bucket_off, n_groups):
 
 @numba.njit(parallel=True, nogil=True, cache=True)
 def _sort_kmers(
-    seq_u8, prot_start, prot_end, keep_prot, prot_hog, k, trans, lookup, n_letters,
-    pos_like, n_chunks,
+    seq_u8, prot_start, prot_end, keep_prot, prot_hog, k, trans, lookup, n_letters, n_chunks,
 ):
     """
-    The positions of the k-mers of the kept proteins (k letters inside the
+    The HOGs of the k-mers of the kept proteins (k letters inside the
     protein), sorted by k-mer code and, within a k-mer, by position; and the
-    HOG of each. This is the suffix array of the buffer, filtered as mkdb
-    filters it, up to the order of the suffixes of each k-mer, which the
-    k-mer table does not depend on.
+    offset of each code in them (code_off, n_letters ** k + 1 entries). The
+    k-mer code depends only on the translated letters, and the code order is
+    the order of the translated k-mers: this is the HOG mask of the suffix
+    array of the translated buffer, filtered as mkdb filtered it, up to the
+    order within a k-mer, which the k-mer table does not depend on.
 
     Two-level parallel counting sort: the k-mers of chunks of proteins go to
     buckets of their first letters (stable; 3 letters for k = 6), then each
@@ -508,22 +399,23 @@ def _sort_kmers(
             off += counts[c, b]
     bucket_off[n_buckets] = off
 
-    pos = np.empty(off, dtype=pos_like.dtype)
     hogs = np.empty(off, dtype=prot_hog.dtype)
     low = np.empty(off, dtype=np.uint16)
     for c in numba.prange(n_chunks):
         _scatter_kmer_buckets(
             seq_u8, prot_start, prot_end, keep_prot, prot_hog, pbounds[c], pbounds[c + 1],
-            k, trans, lookup, lo_div, fill[c], pos, hogs, low,
+            k, trans, lookup, lo_div, fill[c], hogs, low,
         )
 
     # buckets to groups of about the same size, sorted in parallel
+    code_off = np.empty(n_buckets * lo_div + 1, dtype=np.int64)
+    code_off[n_buckets * lo_div] = off
     group_off, group_buckets = _bucket_groups(bucket_off, 4 * n_chunks)
     for g in numba.prange(len(group_off) - 1):
         _sort_kmer_buckets(
-            pos, hogs, low, bucket_off, group_buckets[group_off[g] : group_off[g + 1]], lo_div
+            hogs, low, code_off, bucket_off, group_buckets[group_off[g] : group_off[g + 1]], lo_div
         )
-    return pos, hogs
+    return hogs, code_off
 
 
 @numba.njit(cache=True)
@@ -681,24 +573,19 @@ class Index(object):
             # without it the peak memory varied between runs (Vertebrata
             # 36-54 GB)
             gc.collect()
-            translated = self.alphabet.translate(buff)
-            self._build_kmer_table(buff, translated, modality=modality)
-            del translated
+            self._build_kmer_table(buff, modality=modality)
 
-    def _build_kmer_table(self, seq_buff, translated=None, modality="seq"):
+    def _build_kmer_table(self, seq_buff, modality="seq"):
         """
-        Build the k-mer table of the sequence buffer: the k-mer positions are
-        sorted by k-mer code (_sort_kmers), the codes computed from the original
-        sequences; the positions of a k-mer are found by comparing the
-        translated sequences, as with a reduced alphabet different k-mers of the
-        original sequences belong to the same k-mer.
+        Build the k-mer table of the sequence buffer: the HOGs of the k-mers
+        are sorted by k-mer code (_sort_kmers), the codes computed from the
+        original sequences with the alphabet lookup, so that with a reduced
+        alphabet the k-mers with the same translation have the same code.
 
         modality is "seq" (sequences) or "ss" (3Di sequences, stored with the
         prefix SS). The family and HOG probabilities ignore the k-mers found
         in more families than the document-frequency cap of the modality.
         """
-        if translated is None:
-            translated = self.alphabet.translate(seq_buff)
         max_df = self.kmer_max_df if modality == "seq" else self.ss_kmer_max_df
 
         def estimate_family_prob(tab, idx, h2f, max_df):
@@ -725,11 +612,7 @@ class Index(object):
         prot_start[1:] = prot_end[:-1] + 1
         keep_prot = ~self.sp_filter[self.db._db_Protein.col("SpeOff")]
         prot_hog = self.db._db_Protein.col("HOGoff").astype(np.uint32)
-        # positions as int32 when they fit (as in the suffix array before)
-        pos_like = np.empty(
-            0, dtype=np.int32 if len(seq_u8) <= np.iinfo(np.int32).max else np.int64
-        )
-        sa, sa_mask = _sort_kmers(
+        hogs, code_off = _sort_kmers(
             seq_u8,
             prot_start,
             prot_end,
@@ -739,42 +622,28 @@ class Index(object):
             get_transform(self.k, self.alphabet.DIGITS_AA),
             self.alphabet.DIGITS_AA_LOOKUP,
             len(self.alphabet.DIGITS_AA),
-            pos_like,
             numba.get_num_threads(),
         )
         del prot_start, prot_end, keep_prot, prot_hog
 
         LOG.debug(" - compute k-mer table")
-        table_idx = np.zeros(
-            (len(self.alphabet.DIGITS_AA) ** self.k + 1), dtype=np.uint32
-        )
-
-        # initiate buffer of size sa_mask, which is maximum size if all suffixes are from different HOGs
-        table_buff = np.zeros((len(sa_mask)), dtype=np.uint32)
-
+        table_idx = np.empty(len(code_off), dtype=np.uint32)
         hog_kmer_counts = np.zeros(len(self.db._db_HOG), dtype=np.uint64)
-
         h2f = self.db._db_HOG.col("FamOff")
 
+        # the LCA HOGs are written in place: the table buffer is a view of hogs
         ii_table_buff = _compute_kmer_table(
-            sa,
-            seq_buff,
-            translated,
-            sa_mask,
+            hogs,
+            code_off,
             h2f,
             self.db._db_HOG.col("ParentOff"),
             table_idx,
-            table_buff,
             hog_kmer_counts,
-            self.k,
-            self.alphabet.DIGITS_AA,
-            self.alphabet.DIGITS_AA_LOOKUP,
             max_df,
             numba.get_num_threads(),
         )
-
-        # remove extra space
-        table_buff = table_buff[:ii_table_buff]
+        del code_off
+        table_buff = hogs[:ii_table_buff]
 
         LOG.debug(" - write k-mer table")
         idx = self.db.db.root.Index

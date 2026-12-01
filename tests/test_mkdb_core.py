@@ -688,10 +688,8 @@ def test_mkdb_kernels_are_cached():
     kernels = [
         index._delimiters, index._count_kmer_buckets, index._scatter_kmer_buckets,
         index._sort_kmer_bucket, index._sort_kmer_buckets, index._protein_chunks,
-        index._bucket_groups, index._sort_kmers, index._same_kmer, index._kmer_run_end,
-        index._kmer_chunk_bounds, index._hog_depths, index._lca2, index._kmer_lca_hogs,
-        index._kmer_table_chunk, index._compact_table_buff, index._fill_table_idx_gaps,
-        index._kmer_code, index._shift_offsets, database._median_seq_lengths,
+        index._bucket_groups, index._sort_kmers, index._hog_depths, index._lca2,
+        index._kmer_lca_hogs, index._kmer_table_chunk, index._compact_table_buff, index._kmer_code, index._shift_offsets, database._median_seq_lengths,
         index._compute_kmer_table, index.count_family_occurrence, index.cumulate_counts_nfams,
         index._cumulate_counts_fam,
         hierarchy.get_lca_off, hierarchy.get_root_leaf_offsets,
@@ -794,36 +792,48 @@ def test_kmer_table_matches_reference(seed, n, max_df):
     """
     from _kmer_reference import _compute_kmer_table as reference
 
-    from omamer.alphabets import Alphabet
-    from omamer.index import _compute_kmer_table, _kmer_chunk_bounds
+    from omamer.alphabets import Alphabet, get_transform
+    from omamer.index import _compute_kmer_table, _kmer_code
 
     alphabet = Alphabet(n=n)
     k = 3
     rng = np.random.default_rng(100 * seed + 10 * n + max_df)
     seq_buff, translated, sa, sa_mask, hog_fams, hog_parents = _kmer_table_inputs(alphabet, k, rng)
+    n_codes = len(alphabet.DIGITS_AA) ** k
 
-    def run(kernel, *extra, max_df=max_df):
-        table_idx = np.zeros(len(alphabet.DIGITS_AA) ** k + 1, dtype=np.uint32)
+    def run_reference(max_df):
+        table_idx = np.zeros(n_codes + 1, dtype=np.uint32)
         table_buff = np.zeros(len(sa_mask), dtype=np.uint32)
         counts = np.zeros(len(hog_parents), dtype=np.uint64)
-        n_buff = kernel(
+        n_buff = reference(
             sa, seq_buff, translated, sa_mask, hog_fams, hog_parents,
             table_idx, table_buff, counts, k,
-            alphabet.DIGITS_AA, alphabet.DIGITS_AA_LOOKUP, max_df, *extra,
+            alphabet.DIGITS_AA, alphabet.DIGITS_AA_LOOKUP, max_df,
         )
         return n_buff, table_idx, table_buff[:n_buff], counts
 
-    expected = run(reference)
+    # the input of the kernel: the HOGs by code, and the offset of each code
+    trans = get_transform(k, alphabet.DIGITS_AA)
+    codes = np.array([_kmer_code(seq_buff.view(np.uint8), p, k, trans, alphabet.DIGITS_AA_LOOKUP) for p in sa])
+    assert np.all(np.diff(codes) >= 0)
+    code_off = np.zeros(n_codes + 1, dtype=np.int64)
+    code_off[1:] = np.cumsum(np.bincount(codes, minlength=n_codes))
+
+    def run(n_chunks):
+        hogs = sa_mask.copy()
+        table_idx = np.zeros(n_codes + 1, dtype=np.uint32)
+        counts = np.zeros(len(hog_parents), dtype=np.uint64)
+        n_buff = _compute_kmer_table(hogs, code_off, hog_fams, hog_parents, table_idx, counts, max_df, n_chunks)
+        return n_buff, table_idx, hogs[:n_buff], counts
+
+    expected = run_reference(max_df)
     # k-mers with several LCA HOGs, and LCA HOGs that are not leaves
     assert np.max(np.diff(expected[1].astype(np.int64))) > 3
     assert not set(expected[2]) <= set(sa_mask)
     if max_df:
-        assert np.any(run(reference, max_df=0)[3] != expected[3])
-    # the naive cuts fall inside k-mer runs and are moved
-    bounds = _kmer_chunk_bounds(sa, translated.view(np.uint8), k, 7)
-    assert np.any(bounds != (len(sa) * np.arange(8)) // 7)
-    for n_chunks in (1, 2, 3, 7, len(sa) + 5):
-        got = run(_compute_kmer_table, n_chunks)
+        assert np.any(run_reference(0)[3] != expected[3])
+    for n_chunks in (1, 2, 3, 7, n_codes + 5):
+        got = run(n_chunks)
         assert got[0] == expected[0]
         for g, e in zip(got[1:], expected[1:]):
             np.testing.assert_array_equal(g, e)
@@ -991,15 +1001,16 @@ def test_read_slices_in_worker_processes(tmp_path, monkeypatch):
 @pytest.mark.parametrize("n_chunks", [1, 3, 50])
 def test_sort_kmers_matches_filtered_suffixarray(n_letters, n_chunks):
     """
-    _sort_kmers gives the filtered suffix array of the translated buffer and
-    its HOGs, up to the order of the suffixes within a k-mer: the same k-mers
-    in the same order, each with the same positions and HOGs
+    _sort_kmers gives the HOG mask of the filtered suffix array of the
+    translated buffer, up to the order of the suffixes within a k-mer (by
+    position): the same k-mers in the same order, each with the same HOGs,
+    and the code offsets of these k-mers
     """
     pytest.importorskip("pydivsufsort")
     from _kmer_reference import filtered_suffixarray
 
     from omamer.alphabets import Alphabet, get_transform
-    from omamer.index import _delimiters, _sort_kmers
+    from omamer.index import _delimiters, _kmer_code, _sort_kmers
 
     alphabet = Alphabet(n=n_letters)
     k = 4
@@ -1021,26 +1032,28 @@ def test_sort_kmers_matches_filtered_suffixarray(n_letters, n_chunks):
     prot_end = _delimiters(seq_u8, n)
     prot_start = np.zeros(n, dtype=np.int64)
     prot_start[1:] = prot_end[:-1] + 1
-    sa, mask = _sort_kmers(
+    trans = get_transform(k, alphabet.DIGITS_AA)
+    hogs, code_off = _sort_kmers(
         seq_u8, prot_start, prot_end, ~sp_filter[prot_sp], prot_hog, k,
-        get_transform(k, alphabet.DIGITS_AA), alphabet.DIGITS_AA_LOOKUP,
-        len(alphabet.DIGITS_AA), np.empty(0, dtype=np.int64), n_chunks,
+        trans, alphabet.DIGITS_AA_LOOKUP, len(alphabet.DIGITS_AA), n_chunks,
     )
     tr = translated.view(np.uint8)
 
-    def runs(sa, mask):
-        out = []
-        for p, h in zip(sa.tolist(), mask.tolist()):
-            kmer = tr[p : p + k].tobytes()
-            if not out or out[-1][0] != kmer:
-                out.append((kmer, []))
-            out[-1][1].append((p, h))
-        return [(kmer, sorted(x)) for kmer, x in out]
+    # the expected k-mers: code and HOGs by position
+    expected = []
+    for p, h in zip(exp_sa.tolist(), exp_mask.tolist()):
+        kmer = tr[p : p + k].tobytes()
+        if not expected or expected[-1][0] != kmer:
+            expected.append((kmer, _kmer_code(seq_u8, p, k, trans, alphabet.DIGITS_AA_LOOKUP), []))
+        expected[-1][2].append((p, h))
+    expected = [(code, [h for _, h in sorted(x)]) for _, code, x in expected]
 
-    assert len(sa) == len(exp_sa) > 0
-    assert runs(sa, mask) == runs(exp_sa, exp_mask)
-    # within a k-mer, by position
-    assert all(x == sorted(x) for _, x in runs(sa, mask))
+    assert len(code_off) == len(alphabet.DIGITS_AA) ** k + 1
+    assert code_off[0] == 0 and np.all(np.diff(code_off) >= 0)
+    assert len(hogs) == code_off[-1] == len(exp_sa) > 0
+    got = [(c, hogs[code_off[c] : code_off[c + 1]].tolist()) for c in np.flatnonzero(np.diff(code_off))]
+    assert got == expected
+
 
 
 @pytest.mark.parametrize("seed", range(3))

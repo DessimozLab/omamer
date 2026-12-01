@@ -44,9 +44,6 @@ requirements = [
     "tables>=3.10.1",  # first release supporting numpy 2
     "tqdm",
 ]
-# mkdb no longer needs a suffix-array library (the k-mers are sorted with a
-# counting sort); the extra is kept so that "omamer[build]" still installs
-extra_requirements = {"build": []}
 
 desc = "OMAmer - tree-driven and alignment-free protein assignment to sub-families"
 
@@ -59,9 +56,7 @@ setup(
     description=desc,
     packages=find_packages(),
     install_requires=requirements,
-    extras_require=extra_requirements,
     python_requires=">=3.10",
     license="LGPLv3",
-    #scripts=["bin/omamer"],
     entry_points={'console_scripts': ['omamer = omamer.main:main']}
 )

@@ -1029,6 +1029,7 @@ class Database(object):
             self._db_ChildrenProt[:],
             self._db_Taxonomy[:],
             self._db_ChildrenHOG[:],
+            workers=numba.get_num_threads(),
         )
 
         # this is already a uint32

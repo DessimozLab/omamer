@@ -208,32 +208,14 @@ def get_hog_taxa(hog_off, sp_tab, prot_sp_off, hog_tab, cprot_buff, tax_tab, cho
     return taxa
 
 
-def get_hog2taxa(hog_tab, sp_tab, prot_sp_off, cprot_buff, tax_tab, chog_buff):
+def _hog2taxa_range(lo, hi, lineages, prot_tax, hog_tax, cprot_off, cprot_num, chog_off, chog_num, cprot_buff, chog_buff):
     """
-    Precompute compact hog2taxa.
-
-    Same taxa as get_hog_taxa, built from root-to-leaf lineages computed once
-    per taxon, and with the same updates of a Python set, so that the taxa
-    of a HOG come out in the same order.
+    the number of taxa of each HOG lo..hi-1, and their taxa (get_hog2taxa);
+    the arguments are Python lists
     """
-    tax_parents = tax_tab["ParentOff"]
-    lineages = [
-        tuple(get_root_leaf_offsets(t, tax_parents).tolist())
-        for t in range(len(tax_tab))
-    ]
-    prot_tax = sp_tab["TaxOff"][prot_sp_off].tolist()
-    hog_tax = hog_tab["TaxOff"].tolist()
-    cprot_off = hog_tab["ChildrenProtOff"].tolist()
-    cprot_num = hog_tab["ChildrenProtNum"].tolist()
-    chog_off = hog_tab["ChildrenOff"].tolist()
-    chog_num = hog_tab["ChildrenNum"].tolist()
-    cprot_buff = cprot_buff.tolist()
-    chog_buff = chog_buff.tolist()
-
-    buff_off = 0
-    hog_taxa_idx = [buff_off]
+    hog_taxa_num = []
     hog_taxa_buff = []
-    for hog_off in range(hog_tab.size):
+    for hog_off in range(lo, hi):
         taxa = set()
 
         # add taxa induced by member proteins
@@ -249,10 +231,76 @@ def get_hog2taxa(hog_tab, sp_tab, prot_sp_off, cprot_buff, tax_tab, chog_buff):
         # remove taxa older than the HOG root-taxon
         taxa = taxa.difference(lineages[hog_tax[hog_off]][:-1])
 
-        buff_off += len(taxa)
-        hog_taxa_idx.append(buff_off)
+        hog_taxa_num.append(len(taxa))
         hog_taxa_buff.extend(taxa)
-    return (
-        np.array(hog_taxa_idx, dtype=np.uint32),
-        np.array(hog_taxa_buff, dtype=np.uint32),
-    )
+    return np.array(hog_taxa_num, dtype=np.int64), np.array(hog_taxa_buff, dtype=np.uint32)
+
+
+# the get_hog2taxa arguments of a worker process, as Python lists
+_HOG2TAXA_ARGS = None
+
+
+def _init_hog2taxa_worker(args):
+    global _HOG2TAXA_ARGS
+    _HOG2TAXA_ARGS = [a if isinstance(a, list) else a.tolist() for a in args]
+
+
+def _hog2taxa_worker(lo, hi):
+    return _hog2taxa_range(lo, hi, *_HOG2TAXA_ARGS)
+
+
+# HOGs per task of the parallel get_hog2taxa
+HOG2TAXA_TASK_HOGS = 1 << 17
+
+
+def get_hog2taxa(hog_tab, sp_tab, prot_sp_off, cprot_buff, tax_tab, chog_buff, workers=1):
+    """
+    Precompute compact hog2taxa.
+
+    Same taxa as get_hog_taxa, built from root-to-leaf lineages computed once
+    per taxon, and with the same updates of a Python set, so that the taxa
+    of a HOG come out in the same order. The HOGs are processed in ranges by
+    that many worker processes (the same Python version, so the same set
+    order).
+    """
+    tax_parents = tax_tab["ParentOff"]
+    lineages = [
+        tuple(get_root_leaf_offsets(t, tax_parents).tolist())
+        for t in range(len(tax_tab))
+    ]
+    args = [
+        lineages,
+        sp_tab["TaxOff"][prot_sp_off],
+        hog_tab["TaxOff"],
+        hog_tab["ChildrenProtOff"],
+        hog_tab["ChildrenProtNum"],
+        hog_tab["ChildrenOff"],
+        hog_tab["ChildrenNum"],
+        cprot_buff,
+        chog_buff,
+    ]
+    n = hog_tab.size
+    ranges = [(lo, min(lo + HOG2TAXA_TASK_HOGS, n)) for lo in range(0, n, HOG2TAXA_TASK_HOGS)]
+    if workers <= 1 or len(ranges) <= 1:
+        _init_hog2taxa_worker(args)
+        try:
+            parts = [_hog2taxa_worker(0, n)]
+        finally:
+            _init_hog2taxa_worker([])
+    else:
+        import multiprocessing
+        from concurrent.futures import ProcessPoolExecutor
+
+        # spawn: the parent runs numba and OpenMP threads, which do not
+        # survive a fork
+        with ProcessPoolExecutor(
+            max_workers=workers,
+            mp_context=multiprocessing.get_context("spawn"),
+            initializer=_init_hog2taxa_worker,
+            initargs=(args,),
+        ) as pool:
+            parts = list(pool.map(_hog2taxa_worker, *zip(*ranges)))
+
+    hog_taxa_idx = np.zeros(n + 1, dtype=np.uint32)
+    np.cumsum(np.concatenate([p[0] for p in parts]), out=hog_taxa_idx[1:])
+    return hog_taxa_idx, np.concatenate([p[1] for p in parts])

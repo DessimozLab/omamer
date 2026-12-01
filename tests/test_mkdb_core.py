@@ -890,9 +890,14 @@ def _random_hog_table(rng, n_fams=40, n_prots=600, n_tax=60):
 
 
 @pytest.mark.parametrize("seed", range(3))
-def test_get_hog2taxa_matches_per_hog_taxa(seed):
-    """get_hog2taxa gives the taxa of get_hog_taxa, in the same order"""
+@pytest.mark.parametrize("workers", [1, 3])
+def test_get_hog2taxa_matches_per_hog_taxa(seed, workers, monkeypatch):
+    """get_hog2taxa gives the taxa of get_hog_taxa, in the same order, also
+    from worker processes"""
+    import omamer.hierarchy
     from omamer.hierarchy import get_hog2taxa, get_hog_taxa
+
+    monkeypatch.setattr(omamer.hierarchy, "HOG2TAXA_TASK_HOGS", 7)
 
     rng = np.random.default_rng(seed)
     hog_tab, chog_buff, cprot_buff, tax_tab = _random_hog_table(rng)
@@ -905,7 +910,7 @@ def test_get_hog2taxa_matches_per_hog_taxa(seed):
         taxa = get_hog_taxa(h, sp_tab, prot_sp_off, hog_tab, cprot_buff, tax_tab, chog_buff)
         buff.extend(taxa)
         idx.append(len(buff))
-    got_idx, got_buff = get_hog2taxa(hog_tab, sp_tab, prot_sp_off, cprot_buff, tax_tab, chog_buff)
+    got_idx, got_buff = get_hog2taxa(hog_tab, sp_tab, prot_sp_off, cprot_buff, tax_tab, chog_buff, workers)
     np.testing.assert_array_equal(got_idx, np.array(idx, dtype=np.uint32))
     np.testing.assert_array_equal(got_buff, np.array(buff, dtype=np.uint32))
     # set order is not sorted order for these taxa

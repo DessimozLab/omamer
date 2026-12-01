@@ -285,7 +285,7 @@ def main():
         "normcount and places the query only when its top family is "
         "significant.",
     )
-    for modality, name, exponent in (("seq", "amino-acid", 1.5), ("ss", "3Di", 0.0)):
+    for modality, name, exponent in (("seq", "amino-acid", 0.0), ("ss", "3Di", 0.0)):
         search_parser.add_argument(
             "--{}_kmer_df_exponent".format(modality),
             type=float,
@@ -314,7 +314,7 @@ def main():
     search_parser.add_argument(
         "--seq_mask",
         choices=("tantan+seg", "tantan", "seg", "none"),  # query_mask.SEQ_MASKS
-        default="tantan+seg",
+        default="none",
         help="Masking of the query sequences before their k-mers are counted: "
         "'tantan' masks tandem repeats (tantan, protein defaults), 'seg' "
         "masks every 12-residue window with Shannon entropy <= 2.2 bits, "

@@ -1472,11 +1472,11 @@ class MergeSearch(object):
         summed_alpha=None,
         ss_weight=0.5,
         family_selection="choose_scored",
-        seq_kmer_df_exponent=1.5,
+        seq_kmer_df_exponent=0.0,
         ss_kmer_df_exponent=0.0,
         seq_kmer_df_reference=None,
         ss_kmer_df_reference=None,
-        seq_mask="tantan+seg",
+        seq_mask="none",
     ):
         """
         seqs, struct_seqs: the sequences and the 3Di sequences of the queries

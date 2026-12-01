@@ -32,21 +32,25 @@
   positive score are ranked by normcount and only the top family is tested.
   `filter` is the previous rule (test every candidate, rank the significant
   ones).
-- `search --seq_kmer_df_exponent` / `--ss_kmer_df_exponent` (defaults 1.5 and
-  0): the binomial hit probability of a family is scaled to p_F * (m / m0)^b,
-  with m the mean document frequency (number of families) of the query's k-mers
+- `search --seq_kmer_df_exponent` / `--ss_kmer_df_exponent` (defaults 0, off):
+  the binomial hit probability of a family is scaled to p_F * (m / m0)^b, with
+  m the mean document frequency (number of families) of the query's k-mers
   and m0 the reference (`--*_kmer_df_reference`; default: the posting-weighted
   mean of the index). With `choose_scored`, the candidates and their ranking
   use p_F and only the test of the chosen family (and of the further families
   of `-n`) uses the scaled probability; with `filter`, every candidate is
   tested with it; in summed scores (`sum`, `hybrid`), every candidate is scored
   with it. Queries made of common k-mers then need more hits.
+- `search --seq_mask` (default `none`): masks tandem repeats (`tantan`),
+  low-entropy windows (`seg`) or both (`tantan+seg`) of the query sequences
+  before their k-mers are counted. 3Di queries are not masked.
 
 ### Changed
 
-- The default search is `--family_selection choose_scored` with
-  `--seq_kmer_df_exponent 1.5`. The previous behaviour is
-  `--family_selection filter --seq_kmer_df_exponent 0`.
+- The default search is `--family_selection choose_scored`. With the default
+  `--seq_kmer_df_exponent 0` and `--seq_mask none`, its results are those of
+  2.2.0, except for queries with X (see Fixed). The previous rule is
+  `--family_selection filter`.
 - Faster search: the k-mers are counted in two passes (HOG counts only for the
   families that are placed), and the coverage and count filters and the
   significance bound are applied while scoring. The binomial tail is computed

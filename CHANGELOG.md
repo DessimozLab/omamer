@@ -3,6 +3,10 @@
 
 ## Unreleased
 
+### Changed
+
+- pandas 3 is supported; the `pandas<3` upper bound is removed
+
 ## Version 2.2.0
 
 ### Changed

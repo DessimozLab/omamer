@@ -37,7 +37,7 @@ requirements = [
     "lxml",
     "numba",
     "numpy>=1.26",
-    "pandas>2.0.0,<3",
+    "pandas>2.0.0",
     "property_manager",
     "Rmath4",
     "scipy",

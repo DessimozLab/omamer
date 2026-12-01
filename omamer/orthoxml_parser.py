@@ -507,7 +507,7 @@ class AllSpecies(object):
                 pd.read_csv(fn, sep="\t", comment="#", names=["oma", "xref"], dtype=str)
                 for fn in id_mapping
             )
-            self._extra_xrefs.set_index("xref", inplace=True)
+            self._extra_xrefs = self._extra_xrefs.set_index("xref")
 
 
 class Species(object):

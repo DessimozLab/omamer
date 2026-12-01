@@ -278,7 +278,7 @@ def main():
     search_parser.add_argument(
         "--family_selection",
         choices=("filter", "choose_scored"),
-        default="choose_scored",
+        default="filter",
         help="How the family of a query is selected. 'filter' tests every "
         "candidate family and ranks the significant ones by normcount. "
         "'choose_scored' ranks the candidates with a positive score by "

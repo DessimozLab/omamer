@@ -60,8 +60,10 @@ READ_GAP_BYTES = 1 << 20
 # rows of the HOG table appended at once
 APPEND_BATCH_ROWS = 1000000
 
-# rows of the OMA HogLevel table read at once
+# rows of the OMA HogLevel table read at once (about 1 KB each), by the
+# serial HOG selection and per task of the parallel one
 HOG_READ_CHUNK_ROWS = 1 << 22
+HOG_TASK_ROWS = 1 << 20
 
 
 @numba.njit(nogil=True, cache=True)
@@ -187,6 +189,144 @@ def _read_slice_worker(path, node_path, lo, hi, fields, trim):
     if h is None:
         h = _WORKER_FILES[path] = tables.open_file(path, "r")
     return _select_fields(h.get_node(node_path).read(lo, hi), fields, trim)
+
+
+def _is_descendant_hog(hog1, hog2):
+    """
+    True if hog1 is hog2 or one of its descendants: hog2 is one of the
+    prefixes of hog1 ending before a dot (Database.parse_hogs)
+    """
+    if hog2 is None:
+        return False
+    sep = b"." if isinstance(hog1, bytes) else "."
+    return hog1 == hog2 or hog1.startswith(hog2 + sep)
+
+
+def _select_oma_family(rows, sel, excluded_roothogs):
+    """
+    Select and strip the HOGs of one OMA family. rows: (ID, Level,
+    CompletenessScore, NrMemberGenes) of its HogLevel rows with a level in
+    the taxonomic scope, sorted; sel: the selection parameters
+    (_select_oma_hog_rows). Returns one list per root-HOG kept as a family, in
+    order, of (ID suffix below the root-HOG, OMA HOG id, taxon, size,
+    completeness) of the root-HOG and its sub-HOGs. The root-HOGs left out by
+    the excluded families are appended to excluded_roothogs.
+    """
+    tax2level, roottax, include_younger_fams, min_fam_size, min_fam_completeness, logic, excluded = sel
+    fams = []
+    curr_roothog = None
+    curr_ok = False
+    i = 0
+    n = len(rows)
+    while i < n:
+        hog = rows[i][0]
+        # the HOG taxon is the oldest of its taxa (the first one at the
+        # lowest level)
+        best = i
+        best_level = tax2level[rows[i][1]]
+        j = i + 1
+        while j < n and rows[j][0] == hog:
+            level = tax2level[rows[j][1]]
+            if level < best_level:
+                best, best_level = j, level
+            j += 1
+        _, tax, comp, size = rows[best]
+
+        # a descendant of the current root-HOG is a sub-HOG, stored if the
+        # root-HOG passed the quality thresholds
+        if _is_descendant_hog(hog, curr_roothog):
+            if curr_ok:
+                fams[-1].append((hog[len(curr_roothog) :], hog, tax, size, comp))
+        # else, a new root-HOG (only at the root taxon unless
+        # include_younger_fams), stored if it passes the thresholds
+        elif include_younger_fams or tax == roottax:
+            curr_roothog = hog
+            if logic == "OR":
+                ok = size >= min_fam_size or comp >= min_fam_completeness
+            else:
+                ok = size >= min_fam_size and comp >= min_fam_completeness
+            # families removed on purpose, e.g. to make negative queries
+            if hog.split(b".")[0] in excluded:
+                excluded_roothogs.append(hog)
+                ok = False
+            curr_ok = ok
+            if ok:
+                fams.append([(hog[:0], hog, tax, size, comp)])
+        i = j
+    return fams
+
+
+def _select_oma_hog_rows(hog_tab, lo, hi, sel):
+    """
+    Select the HOGs of the OMA families that start in the rows lo..hi-1 of
+    hog_tab (HogLevel; a PyTables table or an array): the families are the
+    runs of consecutive rows with the same Fam, so a family that starts
+    before lo is left to the previous range, and the last one is read to its
+    end. Only the rows with a level in the taxonomic scope are used: a HOG
+    without such a level is skipped, and only the in-scope levels of a HOG
+    decide. Returns the families (_select_oma_family) and the excluded
+    root-HOGs.
+    sel: (tax2level, root taxon, include_younger_fams, min_fam_size,
+    min_fam_completeness, logic, excluded families)
+    """
+    n = len(hog_tab)
+    rows = hog_tab[lo:hi]
+    if lo > 0:
+        first = np.flatnonzero(rows["Fam"] != hog_tab[lo - 1 : lo]["Fam"][0])
+        if len(first) == 0:
+            return [], []
+        rows = rows[first[0] :]
+    # the last family, to its end
+    parts = [rows]
+    last = rows["Fam"][-1]
+    end, step = hi, 1 << 12
+    while end < n:
+        more = hog_tab[end : min(end + step, n)]
+        stop = np.flatnonzero(more["Fam"] != last)
+        if len(stop):
+            parts.append(more[: stop[0]])
+            break
+        parts.append(more)
+        end += len(more)
+        step *= 2
+    if len(parts) > 1:
+        rows = np.concatenate(parts)
+    del parts
+
+    tax2level = sel[0]
+    fam_col = rows["Fam"]
+    new_run = np.empty(len(rows), dtype=np.bool_)
+    new_run[0] = True
+    new_run[1:] = fam_col[1:] != fam_col[:-1]
+    in_scope = np.fromiter(
+        (x in tax2level for x in rows["Level"].tolist()), dtype=np.bool_, count=len(rows)
+    )
+    run_id = np.cumsum(new_run)[in_scope]
+    rows = rows[in_scope]
+    # the rows as Python values: much faster than numpy record access
+    cols = [rows[c].tolist() for c in ("ID", "Level", "CompletenessScore", "NrMemberGenes")]
+    del rows
+    bounds = np.flatnonzero(np.diff(run_id)) + 1
+    starts = [0] + bounds.tolist()
+    ends = bounds.tolist() + [len(run_id)]
+
+    fams, excluded_roothogs = [], []
+    for i, j in zip(starts, ends):
+        if i == j:
+            continue
+        # sorted by HOG id; (ID, Level) is unique in HogLevel, so this is
+        # the order of np.sort(order="ID") (ID, then the other fields)
+        fam_rows = sorted(zip(*(c[i:j] for c in cols)))
+        fams.extend(_select_oma_family(fam_rows, sel, excluded_roothogs))
+    return fams, excluded_roothogs
+
+
+def _select_oma_hogs_worker(path, node_path, lo, hi, sel):
+    """_select_oma_hog_rows of an HDF5 table, in a worker process"""
+    h = _WORKER_FILES.get(path)
+    if h is None:
+        h = _WORKER_FILES[path] = tables.open_file(path, "r")
+    return _select_oma_hog_rows(h.get_node(node_path), lo, hi, sel)
 
 
 def read_slices(node, ranges, workers=1, fields=None, trim=None):
@@ -969,314 +1109,85 @@ class Database(object):
 
 
 class DatabaseFromOMA(Database):
-    def select_and_strip_OMA_HOGs(self, hog_tab):
-        def _process_oma_hog(
-            tax2level,
-            curr_oma_taxa,
-            curr_oma_hog,
-            curr_oma_roothog,
-            curr_oma_roothog_ok,
-            fam,
-            fam2hogs,
-            hog2oma_hog,
-            hog2tax,
-            hog2gene_nr,
-            hog2completeness,
-            roottax,
-            include_younger_fams,
-            curr_oma_sizes,
-            min_fam_size,
-            curr_oma_comps,
-            min_fam_completeness,
-            logic,
-        ):
-            """
-            - decide whether an OMA HOG should be stored based on current root-HOG and HOG taxa
-            - update root-HOG if necessary and keep track of HOG taxa
-            """
-
-            def _is_descendant(hog1, hog2):
-                """
-                True if hog1 descendant of hog2
-                """
-                return hog2 in self.parse_hogs(hog1)
-
-            def _store(
-                fam,
-                curr_oma_hog,
-                curr_oma_roothog,
-                fam2hogs,
-                hog2oma_hog,
-                hog2tax,
-                hog2gene_nr,
-                hog2completeness,
-                tax,
-                hog_size,
-                hog_comp,
-            ):
-                """
-                - compute SPhog HOG id
-                - fill containers
-                """
-                hog = b".".join(
-                    [
-                        str(fam).encode("ascii"),
-                        *curr_oma_hog.split(b".")[len(curr_oma_roothog.split(b".")) :],
-                    ]
-                )
-
-                fam2hogs[fam].add(hog)
-                hog2oma_hog[hog] = curr_oma_hog
-                hog2tax[hog] = tax
-                hog2gene_nr[hog] = hog_size
-                hog2completeness[hog] = hog_comp
-
-            # compute most ancestral taxon; when absent, flag it with 1000000
-            tax_levels = list(map(lambda x: tax2level.get(x, 1000000), curr_oma_taxa))
-            min_level = min(tax_levels)
-
-            # if none of the HOG taxa within the taxonomic scope defined by the root-taxon, skip the HOG
-            if min_level == 1000000:
-                pass
-
-            else:
-                # the HOG taxon is the older taxon within the taxonimic scope defined by the root-taxon
-                idx = tax_levels.index(min_level)
-                hog_tax = curr_oma_taxa[idx]
-                hog_size = curr_oma_sizes[idx]
-                hog_comp = curr_oma_comps[idx]
-
-                # if the HOG is descendant of current OMA root-HOG, new sub-HOG
-                if _is_descendant(curr_oma_hog, curr_oma_roothog):
-                    # but store only if root-HOG passed quality thresholds
-                    if curr_oma_roothog_ok:
-                        _store(
-                            fam,
-                            curr_oma_hog,
-                            curr_oma_roothog,
-                            fam2hogs,
-                            hog2oma_hog,
-                            hog2tax,
-                            hog2gene_nr,
-                            hog2completeness,
-                            hog_tax,
-                            hog_size,
-                            hog_comp,
-                        )
-
-                # else, new root-HOG (include only root-HOG at root-taxon if include_younger_fams==False)
-                elif (
-                    not include_younger_fams and hog_tax == roottax
-                ) or include_younger_fams:
-                    curr_oma_roothog = curr_oma_hog
-
-                    # but store it only if passes quality thresholds
-                    ok = (
-                        (hog_size >= min_fam_size or hog_comp >= min_fam_completeness)
-                        if logic == "OR"
-                        else (
-                            hog_size >= min_fam_size
-                            and hog_comp >= min_fam_completeness
-                        )
-                    )
-                    # families removed on purpose, e.g. to make negative queries
-                    if curr_oma_hog.split(b".")[0] in excluded_families:
-                        excluded_roothogs.append(curr_oma_hog)
-                        ok = False
-                    if ok:
-                        fam += 1
-                        curr_oma_roothog_ok = True
-
-                        # store after updating fam
-                        _store(
-                            fam,
-                            curr_oma_hog,
-                            curr_oma_roothog,
-                            fam2hogs,
-                            hog2oma_hog,
-                            hog2tax,
-                            hog2gene_nr,
-                            hog2completeness,
-                            hog_tax,
-                            hog_size,
-                            hog_comp,
-                        )
-
-                    else:
-                        curr_oma_roothog_ok = False
-
-            return (fam, curr_oma_roothog, curr_oma_roothog_ok)
-
-        def _process_oma_fam(
-            fam_tab_sort,
-            tax2level,
-            fam,
-            fam2hogs,
-            hog2oma_hog,
-            hog2tax,
-            hog2gene_nr,
-            hog2completeness,
-            roottax,
-            include_younger_fams,
-            min_fam_size,
-            min_fam_completeness,
-            logic,
-        ):
-            """
-            apply _process_oma_hog to one OMA family
-             - fam_tab_sort: slice of the HogLevel table for one family sorted by HOG ids
-             - tax2level: mapper between taxa and their distance from roottax
-            """
-            # bookeepers for HOGs
-            curr_oma_hog = fam_tab_sort[0]["ID"]
-            curr_oma_roothog = None
-            curr_oma_roothog_ok = False
-            curr_oma_taxa = []
-            curr_oma_comps = []
-            curr_oma_sizes = []
-
-            for r in fam_tab_sort:
-                # replacing this with named dtype for fowards compatibility
-                oma_hog = r["ID"]
-                oma_tax = r["Level"]
-                hog_completeness = r["CompletenessScore"]
-                hog_gene_nr = r["NrMemberGenes"]
-                # oma_hog, oma_tax, hog_completeness, hog_gene_nr = r[1], r[2], r[3], r[5]
-
-                # evaluation at new oma HOG
-                if oma_hog != curr_oma_hog:
-                    fam, curr_oma_roothog, curr_oma_roothog_ok = _process_oma_hog(
-                        tax2level,
-                        curr_oma_taxa,
-                        curr_oma_hog,
-                        curr_oma_roothog,
-                        curr_oma_roothog_ok,
-                        fam,
-                        fam2hogs,
-                        hog2oma_hog,
-                        hog2tax,
-                        hog2gene_nr,
-                        hog2completeness,
-                        roottax,
-                        include_younger_fams,
-                        curr_oma_sizes,
-                        min_fam_size,
-                        curr_oma_comps,
-                        min_fam_completeness,
-                        logic,
-                    )
-
-                    # reset for new HOG
-                    curr_oma_taxa = []
-                    curr_oma_sizes = []
-                    curr_oma_comps = []
-                    curr_oma_hog = oma_hog
-
-                # track taxa, completeness and size of current oma HOG
-                curr_oma_taxa.append(oma_tax)
-                curr_oma_comps.append(hog_completeness)
-                curr_oma_sizes.append(hog_gene_nr)
-
-            # end
-            fam, curr_oma_roothog, curr_oma_roothog_ok = _process_oma_hog(
-                tax2level,
-                curr_oma_taxa,
-                curr_oma_hog,
-                curr_oma_roothog,
-                curr_oma_roothog_ok,
-                fam,
-                fam2hogs,
-                hog2oma_hog,
-                hog2tax,
-                hog2gene_nr,
-                hog2completeness,
-                roottax,
-                include_younger_fams,
-                curr_oma_sizes,
-                min_fam_size,
-                curr_oma_comps,
-                min_fam_completeness,
-                logic,
-            )
-
-            return fam
-
-        #
+    def select_and_strip_OMA_HOGs(self, hog_tab, workers=1):
+        """
+        Select the OMA HOGs of the taxonomic scope and number their families:
+        a root-HOG passing the quality thresholds is a family, its sub-HOGs
+        are stored with ids below the family number. hog_tab: the HogLevel
+        table (OMA browser, read in ranges by that many worker processes) or
+        array (OrthoXML).
+        """
         tax2level = dict(zip(self._db_Taxonomy[:]["ID"], self._db_Taxonomy[:]["Level"]))
-        # hog_tab = h5file.root.HogLevel
 
         # root-HOG ids to leave out (mkdb --exclude_families), and the
         # root-HOGs left out
         excluded_families = getattr(self, "excluded_families", set())
         excluded_roothogs = []
+        sel = (
+            tax2level,
+            self.root_taxon.encode("ascii"),
+            self.include_younger_fams,
+            self.min_fam_size,
+            self.min_fam_completeness,
+            self.logic,
+            excluded_families,
+        )
 
-        # containers
+        # The OMA families are the runs of consecutive rows with the same Fam,
+        # selected in ranges of rows (one row-by-row pass over all OMA
+        # families took ~5 min whatever the root taxon).
+        nrows = len(hog_tab)
+        parallel = workers > 1 and isinstance(hog_tab, tables.Table)
+        chunk_rows = HOG_TASK_ROWS if parallel else HOG_READ_CHUNK_ROWS
+        ranges = [(lo, min(lo + chunk_rows, nrows)) for lo in range(0, nrows, chunk_rows)]
+        if parallel:
+            import multiprocessing
+            from concurrent.futures import ProcessPoolExecutor
+
+            path, node_path = hog_tab._v_file.filename, hog_tab._v_pathname
+            # spawn: the parent runs numba and OpenMP threads, which do not
+            # survive a fork
+            pool = ProcessPoolExecutor(
+                max_workers=workers, mp_context=multiprocessing.get_context("spawn")
+            )
+            results = pool.map(
+                _select_oma_hogs_worker,
+                repeat(path), repeat(node_path), *zip(*ranges), repeat(sel),
+            )
+        else:
+            pool = None
+            results = (_select_oma_hog_rows(hog_tab, lo, hi, sel) for lo, hi in ranges)
+
+        # containers, filled in family order
         fam2hogs = defaultdict(set)
         hog2oma_hog = dict()
         hog2tax = dict()
         hog2gene_nr = dict()
         hog2completeness = dict()
-
-        # The OMA families are the runs of consecutive rows with the same Fam.
-        # Only the rows with a HOG level inside the taxonomic scope are kept:
-        # _process_oma_hog skips a HOG without such a level and uses only the
-        # in-scope level of a HOG, so the other rows change nothing. The table
-        # is read in chunks: one row-by-row pass over all OMA families took
-        # ~5 min whatever the root taxon.
-        # hog_tab: a PyTables table (OMA browser) or an array (OrthoXML)
-        nrows = len(hog_tab)
-        chunk_rows = HOG_READ_CHUNK_ROWS
-        kept_rows = []
-        kept_run_id = []
-        prev_fam, run = None, 0
-        for s0 in range(0, nrows, chunk_rows):
-            chunk = hog_tab[s0 : min(s0 + chunk_rows, nrows)]
-            fams = chunk["Fam"]
-            new_run = np.empty(len(chunk), dtype=np.bool_)
-            new_run[0] = prev_fam is not None and fams[0] != prev_fam
-            new_run[1:] = fams[1:] != fams[:-1]
-            run_id = run + np.cumsum(new_run)
-            prev_fam, run = fams[-1], run_id[-1]
-            in_scope = np.fromiter(
-                (x in tax2level for x in chunk["Level"].tolist()),
-                dtype=np.bool_,
-                count=len(chunk),
-            )
-            if in_scope.any():
-                kept_rows.append(chunk[in_scope])
-                kept_run_id.append(run_id[in_scope])
-            del chunk
-
         fam = 0
-        if kept_rows:
-            kept_rows = np.concatenate(kept_rows)
-            kept_run_id = np.concatenate(kept_run_id)
-            bounds = np.flatnonzero(np.diff(kept_run_id)) + 1
-            starts = np.concatenate(([0], bounds))
-            ends = np.concatenate((bounds, [len(kept_rows)]))
-            for i, j in tqdm(
-                zip(starts, ends),
-                total=len(starts),
+        try:
+            for fams, excluded in tqdm(
+                results,
+                total=len(ranges),
                 disable=is_progress_disabled(),
                 mininterval=10,
                 desc="Parsing HOGs",
             ):
-                # select and strip HOGs of one family, sorted by HOG ids
-                fam = _process_oma_fam(
-                    np.sort(kept_rows[i:j], order="ID"),
-                    tax2level,
-                    fam,
-                    fam2hogs,
-                    hog2oma_hog,
-                    hog2tax,
-                    hog2gene_nr,
-                    hog2completeness,
-                    self.root_taxon.encode("ascii"),
-                    self.include_younger_fams,
-                    self.min_fam_size,
-                    self.min_fam_completeness,
-                    self.logic,
-                )
+                excluded_roothogs.extend(excluded)
+                for hogs in fams:
+                    fam += 1
+                    fam_id = str(fam).encode("ascii")
+                    fam_hogs = fam2hogs[fam]
+                    for suffix, oma_hog, tax, size, comp in hogs:
+                        hog = fam_id + suffix
+                        fam_hogs.add(hog)
+                        hog2oma_hog[hog] = oma_hog
+                        hog2tax[hog] = tax
+                        hog2gene_nr[hog] = size
+                        hog2completeness[hog] = comp
+        finally:
+            if pool is not None:
+                pool.shutdown()
 
         if excluded_families:
             matched = {h.split(b".")[0] for h in excluded_roothogs}
@@ -1292,8 +1203,6 @@ class DatabaseFromOMA(Database):
                         len(unmatched), min(unmatched).decode("ascii")
                     )
                 )
-
-        # todo: compute the number of proteins that we need to load in the select_and_filter_OMA_proteins
 
         return fam2hogs, hog2oma_hog, hog2tax, hog2gene_nr, hog2completeness
 
@@ -1776,7 +1685,9 @@ class DatabaseFromOMABrowser(DatabaseFromOMA):
             hog2tax,
             hog2gene_nr,
             hog2completeness,
-        ) = self.select_and_strip_OMA_HOGs(hog_tab=h5file.root.HogLevel)
+        ) = self.select_and_strip_OMA_HOGs(
+            hog_tab=h5file.root.HogLevel, workers=numba.get_num_threads()
+        )
 
         LOG.debug("fill sequence buffer, species table and initiate protein table")
         (

@@ -1089,3 +1089,90 @@ def test_cumulate_counts_nfams_matches_reference(seed):
     expected = reference(*args)
     np.testing.assert_array_equal(cumulate_counts_nfams(*args), expected)
     assert np.any(expected != counts)
+
+
+_HOG_LEVEL_DTYPE = np.dtype(
+    [("Fam", "<i4"), ("ID", "S255"), ("Level", "S255"), ("CompletenessScore", "<f4"),
+     ("ImpliedLosses", "<i4"), ("NrMemberGenes", "<i4"), ("IsRoot", "?"), ("IdxPerLevelTable", "<i4")]
+)
+
+
+def _hog_level_rows(rows):
+    out = np.zeros(len(rows), dtype=_HOG_LEVEL_DTYPE)
+    for i, (fam, hog, level, comp, size) in enumerate(rows):
+        out[i]["Fam"], out[i]["ID"], out[i]["Level"] = fam, hog, level
+        out[i]["CompletenessScore"], out[i]["NrMemberGenes"] = comp, size
+    return out
+
+
+def test_select_oma_hogs_rules():
+    """
+    the selection rules: oldest in-scope taxon of a HOG, quality thresholds of
+    the root-HOG (sub-HOGs of a failed root-HOG dropped), root-HOGs only at the
+    root taxon without include_younger_fams, excluded families
+    """
+    from omamer.database import _select_oma_hog_rows
+
+    tax2level = {b"R": 0, b"A": 1, b"B": 2}
+    tab = _hog_level_rows([
+        # family 1: root-HOG at R (out-of-scope level X ignored), sub-HOGs
+        (1, b"H1", b"X", 0.9, 50), (1, b"H1", b"A", 0.9, 8), (1, b"H1", b"R", 0.9, 9),
+        (1, b"H1.1a", b"B", 0.9, 3), (1, b"H1.1a", b"A", 0.8, 4),
+        # family 2: fails the thresholds, its sub-HOG is dropped
+        (2, b"H2", b"R", 0.1, 2), (2, b"H2.2a", b"A", 0.9, 9),
+        # family 3: root-HOG at a younger taxon; only out-of-scope HOG H3b
+        (3, b"H3", b"A", 0.9, 9), (3, b"H3b", b"X", 0.9, 9),
+        # family 4: excluded
+        (4, b"H4", b"R", 0.9, 9),
+    ])
+
+    def select(include_younger):
+        sel = (tax2level, b"R", include_younger, 6, 0.5, "AND", {b"H4"})
+        return _select_oma_hog_rows(tab, 0, len(tab), sel)
+
+    fams, excluded = select(True)
+    assert excluded == [b"H4"]
+    assert [[(s, h, t, n) for s, h, t, n, _ in f] for f in fams] == [
+        [(b"", b"H1", b"R", 9), (b".1a", b"H1.1a", b"A", 4)],
+        [(b"", b"H3", b"A", 9)],
+    ]
+    fams, _ = select(False)
+    assert [f[0][1] for f in fams] == [b"H1"]
+
+
+@pytest.mark.parametrize("seed", range(3))
+def test_select_oma_hogs_in_ranges(tmp_path, seed):
+    """
+    the HOGs selected in ranges of rows, from an array or an HDF5 table, are
+    those selected at once: a family split by a range bound goes to the range
+    it starts in
+    """
+    from omamer.database import _select_oma_hog_rows
+
+    rng = np.random.default_rng(seed)
+    taxa = [b"R", b"A", b"B", b"C", b"X"]
+    tax2level = {b"R": 0, b"A": 1, b"B": 2, b"C": 2}
+    rows = []
+    for fam in rng.integers(1, 30, 40):
+        roots = [b"F%d" % fam, b"F%dy" % fam]
+        for _ in range(rng.integers(1, 12)):
+            hog = roots[rng.integers(2)] + b"".join(b".%d" % x for x in rng.integers(0, 3, rng.integers(0, 3)))
+            rows.append((fam, hog, taxa[rng.integers(len(taxa))], rng.random(), rng.integers(1, 12)))
+    # unique (ID, Level) per family, as in OMA
+    seen = set()
+    rows = [r for r in rows if (r[0], r[1], r[2]) not in seen and not seen.add((r[0], r[1], r[2]))]
+    tab = _hog_level_rows(rows)
+    sel = (tax2level, b"R", True, 5, 0.5, "OR", set())
+    expected = _select_oma_hog_rows(tab, 0, len(tab), sel)
+    assert len(expected[0]) > 3
+
+    with tables.open_file(str(tmp_path / "h.h5"), "w") as h:
+        table = h.create_table("/", "HogLevel", obj=tab)
+        for source in (tab, table):
+            for size in (1, 2, 5, 17):
+                got = [[], []]
+                for lo in range(0, len(tab), size):
+                    fams, excluded = _select_oma_hog_rows(source, lo, min(lo + size, len(tab)), sel)
+                    got[0] += fams
+                    got[1] += excluded
+                assert tuple(got) == expected

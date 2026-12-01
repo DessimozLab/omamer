@@ -991,6 +991,14 @@ def test_read_slices_in_worker_processes(tmp_path, monkeypatch):
                 exp = [x if len(x) <= 7 else b"" for x in rows["Id"][a:b].tolist()]
                 assert g["Id"].tolist() == exp
                 np.testing.assert_array_equal(g["Nr"], rows["Nr"][a:b])
+            # only the rows with selected (cut) ids
+            sel = np.sort(np.array([b"HOG:3", b"HOG:5HOG", b"HOG:252", b"HOG:250", b"ZZZ"], dtype="S7"))
+            got = list(database.read_slices(h.root.Rows, [(0, 100), (250, 300), (5, 6)], workers,
+                                            fields=["Id", "Nr"], trim={"Id": 7}, select=("Id", sel)))
+            for g, (a, b) in zip(got, [(0, 100), (250, 300), (5, 6)]):
+                exp = [i for i in range(a, b) if len(rows["Id"][i]) <= 7 and rows["Id"][i] in sel.tolist()]
+                assert g["Nr"].tolist() == exp and g["Id"].tolist() == rows["Id"][exp].tolist()
+            assert [len(g["Nr"]) for g in got] == [1, 1, 0]
             offsets = rng.integers(0, 4900, 200)
             lengths = rng.integers(1, 100, 200)
             got = database.read_records(h.root.Buff, offsets, lengths, workers)

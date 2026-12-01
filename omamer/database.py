@@ -164,12 +164,21 @@ def _median_seq_lengths(hog_parents, cprot_off, cprot_num, cprot_buff, prot_seq_
 
 # open read-only HDF5 files of a read_slices worker process, by path
 _WORKER_FILES = {}
+# the row selection of the read_slices worker processes (set once per process)
+_WORKER_SELECT = None
 
 
-def _select_fields(x, fields, trim):
+def _init_worker_select(select):
+    global _WORKER_SELECT
+    _WORKER_SELECT = select
+
+
+def _select_fields(x, fields, trim, select=None):
     """
     the given fields of the table rows x (all of x if None), the byte-string
-    fields in trim cut to their width (longer values become empty)
+    fields in trim cut to their width (longer values become empty); with
+    select = (field, sorted values), only the rows whose (cut) field is one of
+    the values
     """
     if fields is None:
         return x
@@ -180,6 +189,13 @@ def _select_fields(x, fields, trim):
         if w is not None:
             c = np.where(np.char.str_len(c) <= w, c, b"").astype("S{}".format(w))
         cols[f] = c
+    if select is not None:
+        field, values = select
+        c = cols[field]
+        pos = np.searchsorted(values, c)
+        pos[pos == len(values)] = 0
+        keep = np.flatnonzero(values[pos] == c) if len(values) else np.zeros(0, dtype=np.int64)
+        cols = {f: c[keep] for f, c in cols.items()}
     return cols
 
 
@@ -188,7 +204,7 @@ def _read_slice_worker(path, node_path, lo, hi, fields, trim):
     h = _WORKER_FILES.get(path)
     if h is None:
         h = _WORKER_FILES[path] = tables.open_file(path, "r")
-    return _select_fields(h.get_node(node_path).read(lo, hi), fields, trim)
+    return _select_fields(h.get_node(node_path).read(lo, hi), fields, trim, _WORKER_SELECT)
 
 
 def _is_descendant_hog(hog1, hog2):
@@ -329,20 +345,21 @@ def _select_oma_hogs_worker(path, node_path, lo, hi, sel):
     return _select_oma_hog_rows(h.get_node(node_path), lo, hi, sel)
 
 
-def read_slices(node, ranges, workers=1, fields=None, trim=None):
+def read_slices(node, ranges, workers=1, fields=None, trim=None, select=None):
     """
     Yield node[lo:hi] for each (lo, hi) in ranges, in order (for a table: a
     dict of the given fields; byte-string fields in trim cut to the given
-    width, longer values become empty). An HDF5 node is read by that many
-    worker processes, each with its own read-only handle of the file: reading
-    is bound by decompression on one CPU, and HDF5 does not run in parallel
-    threads. At most 2 x workers ranges are in flight.
+    width, longer values become empty; with select = (field, sorted values),
+    only the rows whose field is one of the values). An HDF5 node is read by
+    that many worker processes, each with its own read-only handle of the
+    file: reading is bound by decompression on one CPU, and HDF5 does not run
+    in parallel threads. At most 2 x workers ranges are in flight.
     """
     trim = trim or {}
     if workers <= 1 or not isinstance(node, tables.Leaf) or len(ranges) <= 1:
         for lo, hi in ranges:
             if isinstance(node, tables.Leaf):
-                yield _select_fields(node.read(lo, hi), fields, trim)
+                yield _select_fields(node.read(lo, hi), fields, trim, select)
             else:
                 yield node[lo:hi]
         return
@@ -354,7 +371,10 @@ def read_slices(node, ranges, workers=1, fields=None, trim=None):
     # spawn: the parent runs numba and OpenMP threads, which do not survive
     # a fork
     with ProcessPoolExecutor(
-        max_workers=workers, mp_context=multiprocessing.get_context("spawn")
+        max_workers=workers,
+        mp_context=multiprocessing.get_context("spawn"),
+        initializer=_init_worker_select,
+        initargs=(select,),
     ) as pool:
         pending = []
         it = iter(ranges)
@@ -1819,6 +1839,8 @@ class DatabaseFromOMABrowser(DatabaseFromOMA):
             workers,
             fields=["OmaHOG", "EntryNr", "SeqBufferOffset", "SeqBufferLength"],
             trim={"OmaHOG": hog_id_width},
+            # only the proteins that are members of selected OMA HOGs
+            select=("OmaHOG", sel_oma_hogs),
         )
         for (sp, sp_code, entry_off, _), sp_ent_tab in tqdm(
             zip(genomes, entries),
@@ -1828,16 +1850,13 @@ class DatabaseFromOMABrowser(DatabaseFromOMA):
             desc="Parsing genomes",
         ):
             sp_off = sp2sp_off[sp]
+            # the proteins that are members of selected OMA HOGs
             oma_hogs = sp_ent_tab["OmaHOG"]
-
-            # select proteins that are members of selected OMA HOGs
-            pos = np.searchsorted(sel_oma_hogs, oma_hogs)
-            pos[pos == len(sel_oma_hogs)] = 0
-            keep = np.flatnonzero(sel_oma_hogs[pos] == oma_hogs)
-            if len(keep) > 0:
-                nrs = sp_ent_tab["EntryNr"][keep]
-                seq_offs = sp_ent_tab["SeqBufferOffset"][keep].astype(np.int64)
-                seq_lens = sp_ent_tab["SeqBufferLength"][keep].astype(np.int64)
+            n_keep = len(oma_hogs)
+            if n_keep > 0:
+                nrs = sp_ent_tab["EntryNr"]
+                seq_offs = sp_ent_tab["SeqBufferOffset"].astype(np.int64)
+                seq_lens = sp_ent_tab["SeqBufferLength"].astype(np.int64)
 
                 # sequences with their terminator, read after the loop
                 seq_offsets.append(seq_offs)
@@ -1848,7 +1867,7 @@ class DatabaseFromOMABrowser(DatabaseFromOMA):
                     b"%s%05d" % (sp_code, nr - entry_off) for nr in nrs.tolist()
                 ]
                 id_lens = np.array([len(x) for x in oma_ids], dtype=np.int64)
-                rows = np.zeros(len(keep), dtype=prot_dtype)
+                rows = np.zeros(n_keep, dtype=prot_dtype)
                 rows["IDBufferOff"][0] = id_off
                 np.cumsum(id_lens[:-1], out=rows["IDBufferOff"][1:])
                 rows["IDBufferOff"][1:] += id_off
@@ -1863,7 +1882,7 @@ class DatabaseFromOMABrowser(DatabaseFromOMA):
                 entry_nrs.extend(nrs.tolist())
 
                 # track hog and family
-                for oma_hog in oma_hogs[keep].tolist():
+                for oma_hog in oma_hogs.tolist():
                     hog2protoffs[oma_hog2hog[oma_hog]].add(prot_off)
                     prot_off += 1
 

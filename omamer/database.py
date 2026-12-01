@@ -698,27 +698,25 @@ class Database(object):
     ):
         self._check_open_writeable()
 
-        def _get_parents(hog_off, hog_num, hogs):
+        def _get_parents(hog_off, hogs):
+            """
+            the parent of each HOG: its closest ancestor in the family
+            (find_parent_hog; intermediate HOGs can be missing), by id
+            """
             parents = []
             parent2child_hogs = defaultdict(list)
-
-            # sort alphabetically and track their true offsets
-            alpha_hogs, alpha_hogs_offs = map(
-                np.array, zip(*sorted(zip(hogs, range(hog_num))))
-            )
+            hog_index = {hog_id: i for i, hog_id in enumerate(hogs)}
 
             for i, hog_id in enumerate(hogs):
-                child_hog = hog_off + i
-
-                # use alphabetically sorted hogs here because np.searchsorted
-                parent_hog = self.find_parent_hog(hog_id, alpha_hogs)
-                if parent_hog != -1:
-                    # map back to original hog offset and add the global hog_off
-                    parent_hog = hog_off + alpha_hogs_offs[parent_hog]
+                parent_hog = -1
+                split_hog = hog_id.split(b".")
+                for j in range(len(split_hog) - 1, 0, -1):
+                    p = hog_index.get(b".".join(split_hog[:j]))
+                    if p is not None:
+                        parent_hog = hog_off + p
+                        parent2child_hogs[parent_hog].append(hog_off + i)
+                        break
                 parents.append(parent_hog)
-
-                if parent_hog != -1:
-                    parent2child_hogs[parent_hog].append(child_hog)
 
             return parents, parent2child_hogs
 
@@ -826,19 +824,19 @@ class Database(object):
         for fam_id, hogs in sorted(fam2hogs.items(), key=lambda x: int(x[0])):
             ### hogs
             # sort by level
-            hogs = sorted(hogs, key=lambda x: (len(x.split(b".")), x))
+            leveled = sorted((len(x.split(b".")), x) for x in hogs)
+            hogs = [x for _, x in leveled]
             hog_num = len(hogs)
 
             # parents
-            (parents, parent2child_hogs) = _get_parents(hog_off, hog_num, hogs)
+            (parents, parent2child_hogs) = _get_parents(hog_off, hogs)
 
-            # levels
-            hog_levels = list(map(lambda x: len(x.split(b".")), hogs))
-            hog_level_offsets = (
-                np.cumsum(np.unique(hog_levels, return_counts=True)[1]) + hog_off
-            )
-            hog_level_offsets_num = len(hog_level_offsets)
-            level_offsets.extend(hog_level_offsets)
+            # levels: the end offset of each level
+            hog_level_offsets_num = 0
+            for i in range(1, hog_num + 1):
+                if i == hog_num or leveled[i][0] != leveled[i - 1][0]:
+                    level_offsets.append(hog_off + i)
+                    hog_level_offsets_num += 1
 
             # children hogs
             (

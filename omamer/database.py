@@ -1903,11 +1903,28 @@ class DatabaseFromOMABrowser(DatabaseFromOMA):
         ss_index = structure_h5file.root.index
         ss_buffer = structure_h5file.root.sequences_3di
 
-        ss_entry_nrs = ss_index.col("EntryNr")
+        # the three columns in one pass over the index, in worker processes
+        # (each .col() decompresses the whole table on one CPU)
+        n = len(ss_index)
+        fields = ["EntryNr", "Offset_3DI", "Length_3DI"]
+        parts = list(
+            read_slices(
+                ss_index,
+                [(lo, min(lo + HOG_READ_CHUNK_ROWS, n)) for lo in range(0, n, HOG_READ_CHUNK_ROWS)],
+                numba.get_num_threads(),
+                fields=fields,
+            )
+        )
+        cols = {f: np.concatenate([p[f] for p in parts]) for f in fields} if parts else {
+            f: ss_index.col(f) for f in fields
+        }
+        del parts
+        ss_entry_nrs = cols["EntryNr"]
         order = np.argsort(ss_entry_nrs, kind="mergesort")
         ss_entry_nrs = ss_entry_nrs[order]
-        offsets = ss_index.col("Offset_3DI")[order]
-        lengths = ss_index.col("Length_3DI")[order]
+        offsets = cols["Offset_3DI"][order]
+        lengths = cols["Length_3DI"][order]
+        del cols
         duplicated = ss_entry_nrs[1:][ss_entry_nrs[1:] == ss_entry_nrs[:-1]]
         if len(duplicated) > 0:
             raise ValueError(

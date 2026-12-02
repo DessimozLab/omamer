@@ -1,7 +1,7 @@
 !query-md5: e6d0369d840cc77872edd020e3611ff6
 !search-mode: seq
 !seq-mask: none
-!family-selection: choose_scored
+!family-selection: filter
 !db-info-source: OMA / All.May2026
 !db-info-root_level: Homininae
 !db-info-database_hash: 39031050584e92615dcf00c56accd299

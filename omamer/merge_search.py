@@ -786,23 +786,26 @@ def find_family_candidates(sequence, database, index, scratch):
     # Filter by sequence coverage: there is no point to compute p-values for
     # families that would be filtered by coverage later anyway. Coverage
     # removes about three in four of the hit families at the cost of a few
-    # array reads each; the count filter (`score_family_candidates`) one in
-    # five of the rest.
+    # array reads each.
     min_overlap = 25 / query_len
     covered = np.empty(thread_num_hit_fams, dtype=np.uint32)
     n_covered = 0
+
     for i in range(thread_num_hit_fams):
         family_id = thread_hit_fams[i]
         overlap = (
             thread_fam_highloc[family_id] - thread_fam_lowloc[family_id] + k
         ) / query_len
+
         if overlap >= min_overlap:
             covered[n_covered] = family_id
             n_covered += 1
+
     idx = covered[:n_covered]
     qres = np.zeros(n_covered, dtype=QUERY_FAMILY_RESULT_DTYPE)
     qres["id"][:] = idx
     qres["count"][:] = thread_fam_counts[idx]
+
     for i in range(n_covered):
         family_id = idx[i]
         qres["overlap"][i] = (
@@ -1068,13 +1071,17 @@ def place_family_results(
 
 @numba.njit(nogil=True)
 def place_sequence(
-    family_results, subfam_results, sequence, sequence_id, database, index,
+    family_results, subfam_results,
+    sequence, sequence_id,
+    database, index,
     config, scratch,
 ):
-    """Search and place one query in one modality; False if not placed."""
+    """Search and place one query sequence; False if not placed."""
+
     (qres, n, kmers, sum_df) = find_family_candidates(
         sequence, database, index, scratch
     )
+
     if len(qres) > 0:
         qres = select_family_candidates(
             qres, n, index, config, query_probability_scale(index, sum_df, n)
@@ -1083,7 +1090,8 @@ def place_sequence(
         return False
 
     place_family_results(
-        family_results, subfam_results, sequence_id, qres, n, kmers, database,
+        family_results, subfam_results,
+        sequence_id, qres, n, kmers, database,
         index, config,
     )
     return True
@@ -1258,13 +1266,9 @@ def lookup_queries(
     ss_index, config, num_threads,
 ):
     """
-    Search and place every query of the batch in the mode `config.mode`
-    (SEARCH_*): the sequences with `seq_index`, the 3Di with `ss_index` (a
-    single-modality search may pass the same batch and index twice).
-
-    num_threads is passed in (numba.get_num_threads() of the caller): that
-    threading-layer intrinsic embeds a runtime function pointer, which
-    would make this kernel non-cacheable.
+    Search and place every query of the batch in the mode `config.mode`:
+    the sequences with `seq_index`, the 3Di with `ss_index`.
+    A single-modality search may pass the same batch and index twice.
     """
     scratch = make_search_scratch(num_threads, database.families.size)
     mode = config.mode

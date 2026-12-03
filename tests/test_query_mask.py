@@ -3,10 +3,10 @@ from collections import Counter
 
 import pytest
 
-from omamer.query_mask import QueryMasker, entropy_mask
+from omamer.query_mask import QueryMasker, entropy_mask, ENTROPY_EXTENSION_BITS
 
 
-def _entropy_mask_reference(s, k=2.2, w=12):
+def _entropy_mask_reference(s, k=ENTROPY_EXTENSION_BITS, w=12):
     out = list(s)
     for i in range(len(s) - w + 1):
         c = Counter(s[i:i + w])
@@ -19,7 +19,7 @@ def _entropy_mask_reference(s, k=2.2, w=12):
     "seq",
     [
         "MKTAYIAKQRQISFVKSHFSRQ",
-        "MSTNPKPQQQQQQQQQQQQQQRKTKRNTNRR",
+        "MSTNPKPYIAKQQQQQQQQQQQQQQQRKTKRNTNSHFSRRR",
         "ACDEFGHIKLMNPQRSTVWY" * 2,
         "MKAAAAAAAAGGGGPLW",
         "SHORT",

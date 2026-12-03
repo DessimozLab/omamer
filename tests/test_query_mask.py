@@ -6,12 +6,27 @@ import pytest
 from omamer.query_mask import QueryMasker, entropy_mask
 
 
-def _entropy_mask_reference(s, k=2.2, w=12):
-    out = list(s)
-    for i in range(len(s) - w + 1):
+def _entropy_mask_reference(s, trigger=2.2, extension=2.5, w=12):
+    """
+    runs of consecutive windows with entropy <= extension are masked whole
+    if one of their windows has entropy <= trigger
+    """
+    def h(i):
         c = Counter(s[i:i + w])
-        if -sum(v / w * math.log2(v / w) for v in c.values()) <= k:
-            out[i:i + w] = "X" * w
+        return -sum(v / w * math.log2(v / w) for v in c.values())
+
+    out = list(s)
+    runs, run = [], []
+    for i in range(len(s) - w + 1):
+        if h(i) <= extension:
+            run.append(i)
+        else:
+            runs.append(run)
+            run = []
+    runs.append(run)
+    for run in runs:
+        if run and any(h(i) <= trigger for i in run):
+            out[run[0]:run[-1] + w] = "X" * (run[-1] + w - run[0])
     return "".join(out)
 
 

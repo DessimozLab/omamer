@@ -1330,6 +1330,11 @@ class MergeSearch(object):
         self.kmer_df_correction = {}
         # the masker of the query sequences, built on first use
         self._query_masker = None
+        # the masking of the indexed sequences, None for a database built
+        # before it was recorded
+        self.index_masker = QueryMasker.from_index_attrs(
+            self.db.db.root.Index._v_attrs
+        )
 
         self.include_extant_genes = include_extant_genes
 
@@ -1406,6 +1411,33 @@ class MergeSearch(object):
             np.ascontiguousarray(self.hog_tab["FamOff"]),
         )
 
+    def query_masker(self, seq_mask=None):
+        """
+        The masker of the query sequences. The k-mers of the queries and of
+        the index must come from the same masking, so a database that records
+        the masking of its sequences (`index_masker`) imposes it: seq_mask
+        must then be None or its method. A database without this record
+        (built before 2.3.0) has an unmasked index; seq_mask (None: "none")
+        then masks the queries only.
+        """
+        if self.index_masker is not None:
+            if seq_mask is not None and seq_mask != self.index_masker.method:
+                raise ValueError(
+                    "The sequences of the database were masked with {!r}: the "
+                    "queries must be masked the same way, got seq_mask "
+                    "{!r}".format(self.index_masker.method, seq_mask)
+                )
+            return self.index_masker
+        method = "none" if seq_mask is None else seq_mask
+        if self._query_masker is None or self._query_masker.method != method:
+            if method != "none":
+                LOG.warning(
+                    "The database records no masking of its sequences (built "
+                    "before 2.3.0): only the queries are masked ({})".format(method)
+                )
+            self._query_masker = QueryMasker(method)
+        return self._query_masker
+
     def _kmer_index(self, modality, df_exponent=0.0, df_reference=None):
         """
         The k-mer index and models of a modality ('seq' or 'ss'), with the
@@ -1480,7 +1512,7 @@ class MergeSearch(object):
         ss_kmer_df_exponent=0.0,
         seq_kmer_df_reference=None,
         ss_kmer_df_reference=None,
-        seq_mask="none",
+        seq_mask=None,
     ):
         """
         seqs, struct_seqs: the sequences and the 3Di sequences of the queries
@@ -1500,8 +1532,9 @@ class MergeSearch(object):
         seq_kmer_df_reference, ss_kmer_df_reference: m0 (None: the
         posting-weighted mean df of the index, `kmer_df_reference`).
         seq_mask: masking of the query sequences before the k-mers are
-        extracted, one of `SEQ_MASKS` (see `query_mask`); 3Di queries are
-        not masked.
+        extracted, one of `SEQ_MASKS` (see `query_mask`), or None: the
+        masking recorded in the database (see `query_masker`); 3Di queries
+        are not masked.
         """
         t0 = time()
         if not 0.0 < alpha <= 1.0:
@@ -1524,10 +1557,8 @@ class MergeSearch(object):
             if reference is not None and not reference > 0.0:
                 raise ValueError("kmer_df_reference must be positive")
 
-        if len(seqs) > 0 and seq_mask != "none":
-            if self._query_masker is None or self._query_masker.method != seq_mask:
-                self._query_masker = QueryMasker(seq_mask)
-            seqs = self._query_masker.mask_all(seqs)
+        if len(seqs) > 0:
+            seqs = self.query_masker(seq_mask).mask_all(seqs)
         sbuff = SequenceBuffer(seqs=seqs, ids=ids)
         ssbuff = SequenceBuffer(seqs=struct_seqs, ids=ids)
         if len(struct_seqs) > 0 and not self.has_structure:

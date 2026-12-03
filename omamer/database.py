@@ -1111,6 +1111,12 @@ class Database(object):
         meta["nr species"] = len(self._db_Species)
         meta["nr indexed species"] = (len(self._db_Species) - np.sum(self.ki.sp_filter))
         meta["hidden taxa"] = self.ki.hidden_taxa
+        from .query_mask import QueryMasker
+
+        masker = QueryMasker.from_index_attrs(self.db.root.Index._v_attrs)
+        meta["sequence masking"] = (
+            masker.method if masker is not None else "none (not recorded)"
+        )
         return meta
 
     def add_md5_hash(self):

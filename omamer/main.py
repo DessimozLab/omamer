@@ -173,6 +173,19 @@ def main():
             "database. 0: no cap.".format(name),
         )
     mkdb_parser.add_argument(
+        "--seq_mask",
+        choices=("tantan+seg", "tantan", "seg", "none"),  # query_mask.SEQ_MASKS
+        default="none",
+        help="Masking of the amino-acid sequences before their k-mers are "
+        "indexed: 'tantan' masks tandem repeats (tantan, protein defaults), "
+        "'seg' masks low-complexity regions (12-residue windows with Shannon "
+        "entropy <= 2.2 bits, extended over adjacent windows <= 2.5 bits), "
+        "'tantan+seg' applies both, in this order. k-mers with masked "
+        "residues are left out of the index and of the family and HOG "
+        "probabilities. The masking is recorded in the database, and the "
+        "search masks the queries the same way. 3Di sequences are not masked.",
+    )
+    mkdb_parser.add_argument(
         "--oma_path",
         help="Path to OMA browser release (must include OmaServer.h5 and speciestree.nwk). [BROWSERBUILD]",
     )
@@ -314,12 +327,13 @@ def main():
     search_parser.add_argument(
         "--seq_mask",
         choices=("tantan+seg", "tantan", "seg", "none"),  # query_mask.SEQ_MASKS
-        default="none",
-        help="Masking of the query sequences before their k-mers are counted: "
-        "'tantan' masks tandem repeats (tantan, protein defaults), 'seg' "
-        "masks every 12-residue window with Shannon entropy <= 2.2 bits, "
-        "'tantan+seg' applies both, in this order. Masked residues are "
-        "skipped like X. 3Di queries are not masked.",
+        default=None,
+        help="Masking of the query sequences before their k-mers are counted "
+        "(see mkdb --seq_mask). Default: the masking of the database's "
+        "sequences, which is recorded in the database and which a different "
+        "value may not override; 'none' for a database without this record "
+        "(built before 2.3.0), whose queries alone are then masked. 3Di "
+        "queries are not masked.",
     )
     search_parser.add_argument(
         "-fo",

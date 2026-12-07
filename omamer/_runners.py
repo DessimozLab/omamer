@@ -145,6 +145,7 @@ def mkdb_oma(args):
         ss_kmer_max_df=args.ss_max_df,
         seq_min_distinct=args.seq_min_distinct,
         ss_min_distinct=args.ss_min_distinct,
+        seq_mask=args.seq_mask,
     )
     db.ki.sp_filter
     db.ki.build_kmer_table(seq_buff, ss_buff)
@@ -329,7 +330,10 @@ def search(args):
                         file=args.out,
                     )
                     if mode != SEARCH_STRUCTURE:
-                        print("!seq-mask: {}".format(args.seq_mask), file=args.out)
+                        print(
+                            "!seq-mask: {}".format(ms.query_masker(args.seq_mask).method),
+                            file=args.out,
+                        )
                     if mode in (SEARCH_SUM, SEARCH_HYBRID):
                         print("!ss-weight: {:g}".format(args.ss_weight), file=args.out)
                         print(

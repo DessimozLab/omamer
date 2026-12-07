@@ -31,6 +31,7 @@ import tables
 from ._utils import LOG
 from .alphabets import Alphabet, get_transform
 from .hierarchy import get_leaves
+from .query_mask import QueryMasker
 
 
 # elements per chunk of the k-mer table arrays: blosc splits a chunk among
@@ -255,31 +256,48 @@ def _delimiters(seq_u8, n):
 
 
 @numba.njit(cache=True)
-def _count_kmer_buckets(seq_u8, prot_start, prot_end, keep_prot, lo, hi, k, trans, lookup, lo_div, counts):
+def _has_letter(seq_u8, p, k, letter):
+    """True if the k-mer at p contains the letter (byte); never for letter < 0"""
+    if letter < 0:
+        return False
+    for i in range(k):
+        if seq_u8[p + i] == letter:
+            return True
+    return False
+
+
+@numba.njit(cache=True)
+def _count_kmer_buckets(seq_u8, prot_start, prot_end, keep_prot, lo, hi, k, trans, lookup, lo_div, skip, counts):
     """
-    count the k-mers of the kept proteins lo..hi-1 by bucket (code // lo_div)
+    count the k-mers of the kept proteins lo..hi-1 by bucket (code // lo_div),
+    without those containing the letter skip (if >= 0)
     """
     for i in range(lo, hi):
         if not keep_prot[i]:
             continue
         for p in range(prot_start[i], prot_end[i] - k + 1):
+            if _has_letter(seq_u8, p, k, skip):
+                continue
             counts[_kmer_code(seq_u8, p, k, trans, lookup) // lo_div] += 1
 
 
 @numba.njit(cache=True)
 def _scatter_kmer_buckets(
     seq_u8, prot_start, prot_end, keep_prot, prot_hog, lo, hi, k, trans, lookup, lo_div,
-    fill, hogs, low,
+    skip, fill, hogs, low,
 ):
     """
     write the k-mers of the kept proteins lo..hi-1 into their buckets (from
-    fill, which is advanced): HOG and code % lo_div
+    fill, which is advanced): HOG and code % lo_div; as _count_kmer_buckets,
+    without those containing the letter skip
     """
     for i in range(lo, hi):
         if not keep_prot[i]:
             continue
         hog = prot_hog[i]
         for p in range(prot_start[i], prot_end[i] - k + 1):
+            if _has_letter(seq_u8, p, k, skip):
+                continue
             code = _kmer_code(seq_u8, p, k, trans, lookup)
             b = code // lo_div
             j = fill[b]
@@ -362,10 +380,11 @@ def _bucket_groups(bucket_off, n_groups):
 @numba.njit(parallel=True, nogil=True, cache=True)
 def _sort_kmers(
     seq_u8, prot_start, prot_end, keep_prot, prot_hog, k, trans, lookup, n_letters, n_chunks,
+    skip=-1,
 ):
     """
     The HOGs of the k-mers of the kept proteins (k letters inside the
-    protein), sorted by k-mer code and, within a k-mer, by position; and the
+    protein, none of them the letter skip if skip >= 0), sorted by k-mer code and, within a k-mer, by position; and the
     offset of each code in them (code_off, n_letters ** k + 1 entries). The
     k-mer code depends only on the translated letters, and the code order is
     the order of the translated k-mers: this is the HOG mask of the suffix
@@ -392,7 +411,7 @@ def _sort_kmers(
     for c in numba.prange(n_chunks):
         _count_kmer_buckets(
             seq_u8, prot_start, prot_end, keep_prot, pbounds[c], pbounds[c + 1],
-            k, trans, lookup, lo_div, counts[c],
+            k, trans, lookup, lo_div, skip, counts[c],
         )
 
     # bucket-major, chunk-minor offsets: the buckets keep the position order
@@ -411,7 +430,7 @@ def _sort_kmers(
     for c in numba.prange(n_chunks):
         _scatter_kmer_buckets(
             seq_u8, prot_start, prot_end, keep_prot, prot_hog, pbounds[c], pbounds[c + 1],
-            k, trans, lookup, lo_div, fill[c], hogs, low,
+            k, trans, lookup, lo_div, skip, fill[c], hogs, low,
         )
 
     # buckets to groups of about the same size, sorted in parallel
@@ -496,6 +515,7 @@ class Index(object):
         ss_kmer_max_df=0,
         seq_min_distinct=None,
         ss_min_distinct=None,
+        seq_mask="none",
     ):
         # load database object
         self.db = db
@@ -515,6 +535,11 @@ class Index(object):
             self.ss_kmer_max_df = int(ss_kmer_max_df)
             # low-complexity k-mer mask of each modality, stored for search
             self.min_distinct = {"seq": seq_min_distinct, "ss": ss_min_distinct}
+            # masking of the sequences (repeats, low-complexity regions)
+            # before their k-mers are indexed, stored for search
+            self.seq_masker = (
+                seq_mask if isinstance(seq_mask, QueryMasker) else QueryMasker(seq_mask)
+            )
 
         self.alphabet = Alphabet(n=alphabet_n)
 
@@ -600,6 +625,12 @@ class Index(object):
         modality is "seq" (sequences) or "ss" (3Di sequences, stored with the
         prefix SS). The family and HOG probabilities ignore the k-mers found
         in more families than the document-frequency cap of the modality.
+
+        With a sequence mask (seq_masker), the sequences are masked in place
+        (seq_buff is modified) as the queries are at search, and the k-mers
+        with X are left out of the table, as they are at search: the family
+        and HOG probabilities then describe the k-mers that a masked query
+        can hit.
         """
         max_df = self.kmer_max_df if modality == "seq" else self.ss_kmer_max_df
 
@@ -618,7 +649,6 @@ class Index(object):
 
             return hog_occ / hog_counts.sum()
 
-        LOG.debug(" - sort the k-mers and get their HOGs")
         n = len(self.db._db_Protein)
         seq_u8 = seq_buff.view(np.uint8)
         # proteins end with the delimiter (the space)
@@ -626,7 +656,20 @@ class Index(object):
         prot_start = np.zeros(n, dtype=np.int64)
         prot_start[1:] = prot_end[:-1] + 1
         keep_prot = ~self.sp_filter[self.db._db_Protein.col("SpeOff")]
+        skip = -1
+        if modality == "seq" and self.seq_masker.method != "none":
+            LOG.debug(" - mask the sequences: {!r}".format(self.seq_masker))
+            n_masked = self.seq_masker.mask_buffer(
+                seq_u8, prot_start, prot_end, keep_prot, numba.get_num_threads()
+            )
+            LOG.debug(
+                "   - {} residues masked ({:.2%})".format(
+                    n_masked, n_masked / max(1, int((prot_end - prot_start)[keep_prot].sum()))
+                )
+            )
+            skip = int(ord("X"))
         prot_hog = self.db._db_Protein.col("HOGoff").astype(np.uint32)
+        LOG.debug(" - sort the k-mers and get their HOGs")
         hogs, code_off = _sort_kmers(
             seq_u8,
             prot_start,
@@ -638,6 +681,7 @@ class Index(object):
             self.alphabet.DIGITS_AA_LOOKUP,
             len(self.alphabet.DIGITS_AA),
             numba.get_num_threads(),
+            skip,
         )
         del prot_start, prot_end, keep_prot, prot_hog
 
@@ -667,6 +711,9 @@ class Index(object):
         min_distinct = self.min_distinct.get(modality)
         if min_distinct is not None:
             idx._f_setattr("{}_kmer_min_distinct".format(modality), int(min_distinct))
+        if modality == "seq":
+            for name, value in self.seq_masker.index_attrs().items():
+                idx._f_setattr(name, value)
         for name, arr in (("TableIndex", table_idx), ("TableBuffer", table_buff)):
             self.db.db.create_carray(
                 idx,

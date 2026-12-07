@@ -3,15 +3,38 @@ from collections import Counter
 
 import pytest
 
-from omamer.query_mask import QueryMasker, entropy_mask, ENTROPY_EXTENSION_BITS
+from omamer.query_mask import (
+    QueryMasker,
+    entropy_mask,
+    ENTROPY_WINDOW,
+    ENTROPY_TRIGGER_BITS,
+    ENTROPY_EXTENSION_BITS,
+)
 
 
-def _entropy_mask_reference(s, k=ENTROPY_EXTENSION_BITS, w=12):
-    out = list(s)
-    for i in range(len(s) - w + 1):
+def _entropy_mask_reference(
+    s, trigger=ENTROPY_TRIGGER_BITS, extension=ENTROPY_EXTENSION_BITS, w=ENTROPY_WINDOW
+):
+    """
+    runs of consecutive windows with entropy <= extension are masked whole
+    if one of their windows has entropy <= trigger
+    """
+    def h(i):
         c = Counter(s[i:i + w])
-        if -sum(v / w * math.log2(v / w) for v in c.values()) <= k:
-            out[i:i + w] = "X" * w
+        return -sum(v / w * math.log2(v / w) for v in c.values())
+
+    out = list(s)
+    runs, run = [], []
+    for i in range(len(s) - w + 1):
+        if h(i) <= extension:
+            run.append(i)
+        else:
+            runs.append(run)
+            run = []
+    runs.append(run)
+    for run in runs:
+        if run and any(h(i) <= trigger for i in run):
+            out[run[0]:run[-1] + w] = "X" * (run[-1] + w - run[0])
     return "".join(out)
 
 
@@ -19,9 +42,12 @@ def _entropy_mask_reference(s, k=ENTROPY_EXTENSION_BITS, w=12):
     "seq",
     [
         "MKTAYIAKQRQISFVKSHFSRQ",
+        "MSTNPKPQQQQQQQQQQQQQQRKTKRNTNRR",
         "MSTNPKPYIAKQQQQQQQQQQQQQQQRKTKRNTNSHFSRRR",
         "ACDEFGHIKLMNPQRSTVWY" * 2,
         "MKAAAAAAAAGGGGPLW",
+        # windows <= ENTROPY_EXTENSION_BITS, none <= ENTROPY_TRIGGER_BITS
+        "MKWYPHRCAAGTTESGGEASFVIHWYCP",
         "SHORT",
     ],
 )
@@ -31,6 +57,13 @@ def test_entropy_mask_matches_reference(seq):
 
 def test_entropy_mask_keeps_complex_sequence():
     seq = "ACDEFGHIKLMNPQRSTVWY"
+    assert entropy_mask(seq) == seq
+
+
+def test_entropy_mask_needs_trigger():
+    # windows of 2.292 and 2.459 bits: within the extension threshold but
+    # above the trigger, so the region is not masked
+    seq = "MKWYPHRCAAGTTESGGEASFVIHWYCP"
     assert entropy_mask(seq) == seq
 
 

@@ -1,7 +1,7 @@
 
 # Change log
 
-## Unreleased
+## Version 2.2.1
 
 - pandas 3 is supported; the `pandas<3` upper bound is removed
 

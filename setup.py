@@ -37,7 +37,7 @@ requirements = [
     "lxml",
     "numba",
     "numpy>=1.26",
-    "pandas>2.0.0,<3",
+    "pandas>2.0.0",
     "property_manager",
     "pytantan",
     "scipy",
@@ -45,15 +45,20 @@ requirements = [
     "tqdm",
 ]
 
+with open("README.md", "rt", encoding="utf-8") as fp:
+    long_desc = fp.read()
+
 desc = "OMAmer - tree-driven and alignment-free protein assignment to sub-families"
 
 setup(
     name=name,
     version=__version__,
     author="Victor Rossier and Alex Warwick Vesztrocy",
-    email="alex@warwickvesztrocy.co.uk",
+    author_email="alex@warwickvesztrocy.co.uk",
     url="https://github.com/DessimozLab/omamer",
     description=desc,
+    long_description=long_desc,
+    long_description_content_type="text/markdown",
     packages=find_packages(),
     install_requires=requirements,
     python_requires=">=3.10",

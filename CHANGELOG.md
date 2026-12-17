@@ -1,4 +1,81 @@
-# Change log
+# Changelog
+
+
+## Version 2.3.0
+
+This release introduces significant performance optimizations, 
+experimental support for 3Di sequences, and sequence masking.
+
+### Added: 3Di support
+
+OMAmer now supports indexing and searching 3Di sequences 
+alongside amino-acid sequences. This functionality is experimental 
+and may change in future releases.
+
+- `mkdb --structures` indexes 3Di sequences alongside protein sequences. 
+It accepts an OMA browser structure file (OmaServer.structure.h5) for an 
+OMA browser build, or FASTA files for an OrthoXML build. Every indexed 
+protein must have a corresponding 3Di sequence.
+
+- `search -s/--structure` takes the 3Di sequences of the queries, 
+with the same identifiers and in the same order as `--query`. 
+The database must contain a 3Di index.
+
+- `search --search_mode` controls how amino-acid and 3Di sequences 
+are used: `seq` (classic search), `ss` (3Di only), 
+`sqs` (sequence search followed by 3Di if no hit is found), 
+`auto` (best-performing combination), and other experimental modes.
+
+The search output contains a new modality column indicating which modality was used to place the query.
+
+### Added: sequence masking
+
+`mkdb --seq_mask` enables low-complexity and repeat masking before indexing. 
+Supported methods are `none`, `tantan`, `seg` (a custom SEG-like algorithm), and `tantan+seg`.
+
+`search --seq_mask` controls query sequence masking. Development option; 
+please use `mkdb --seq_mask` instead. By default, it uses the masking method 
+recorded in the database, or none for databases built before `2.3.0`.
+
+3Di sequences are not masked.
+
+
+### Changed
+
+- Optimized search kernel: faster candidate family selection and filters.
+- Replaced Loader's algorithm for binomial tail computation (Rmath4) 
+with a faster in-house implementation in Numba, while maintaining numerical accuracy.
+- Reimplemented k-mer counting in `mkdb` without suffix arrays, 
+reducing memory usage during indexing and removing the pysais dependency.
+- `mkdb` builds the protein table in batches for OMA browser databases, 
+substantially reducing build time for large taxonomic ranges.
+
+
+### Fixed
+
+- The species tree reader now handles double-quoted taxon names, 
+as found in the OMA browser All.May2026 species tree.
+- `mkdb --orthoxml` no longer assigns genes to the wrong species 
+when their gene identifiers do not form contiguous ranges ordered by species.
+- With `--reduced_alphabet`, search incorrectly sanitized queries using 
+the reduced alphabet, replacing valid amino acids and lowercase letters with X.
+- search no longer counts k-mers containing X towards the query's total number of k-mers.
+- `search -n` no longer reads beyond array bounds when fewer than the 
+requested number of families are found.
+
+
+### Development options
+
+- `mkdb --seq_max_df / --ss_max_df`: ignore k-mers occurring in more than the 
+specified number of families.
+- `mkdb --seq_min_distinct / --ss_min_distinct`: ignore k-mers containing fewer
+than the specified number of distinct letters at search time.
+- `search --seq_kmer_df_exponent / --ss_kmer_df_exponent`: rescale family null 
+hit probabilities based on the query's mean k-mer document frequency.
+- `search --family_selection choose_scored`: rank candidates with positive 
+scores by normcount and test the top-ranked family.
+- `mkdb --exclude_families`: exclude the specified root HOGs from an OMA browser build.
+
 
 ## Version 2.2.1
 
@@ -8,99 +85,6 @@
 
 - Opening a database built with OMAmer <= 0.2.3 throws an error
 
-
-## Version 2.2.0
-
-This release contains significant performance optimizations and new features:
-3Di support and sequence masking.
-
-### Added: 3Di support
-
-This release merges in an experimental support for the 3Di sequences. 3Di sequences
-can be provided together with the input protein sequences to be indexed and searched.
-It has been in development for a long time in parallel with the main branch. We have 
-not finished our work on 3Di support, so this functionality may change in future. 
-
-Main commands:
-- `mkdb` takes optional `--structures` to index 3Di sequences.
-  OMA browser structure file (`OmaServer.structure.h5`) for a browser build,
-  or FASTA files with the protein ids for an OrthoXML build. 
-  Every selected protein needs a 3Di sequence.
-- `search -s/--structure` takes the 3Di sequences of the queries 
-  (same ids, in the same order as `--query`); the database must have a 3Di index.
-- `search --search_mode`: `auto`, `seq` (classic search), `ss` (3Di only), 
-  `sqs` (sequence, then 3Di if no hit), and other experimental options. 
-  `auto` corresponds to the best-performing combination of sequence and structure.
-- The output file contains a new column `modality` describing what was 
-  used to place the query.
-
-### Added: sequence masking
-
-Added low complexity and repeat masking at indexing time and search time.
-Tantan, a custom SEG-like algorithm, and combination of these is supported.
-
-- `search --seq_mask` supports `none`, `tantan`, `seg`, `tantan+seg`.
-  3Di queries are not masked.
-
-
-### Changed
-
-- Optimized search kernel: faster candidate family selection and filters.
-- Switched from the Loader's algorithm for binomial tail computation (Rmath4) to an 
-  in-house implementation in numba. Experiments showed we win some time 
-  while staying accurate.
-- `mkdb`: reimplemented k-mer counting, dropped `pysais` and suffix arrays. Improved RAM usage
-  for indexing.
-- `mkdb` stores the HOGs of a family level in a fixed order, so repeated builds
-  of the same input produce identical databases
-- `search --include_extant_genes` no longer reloads the database tables for
-  every result row, which made it very slow on large databases
-- `mkdb --orthoxml` reads the species tree from the `<taxonomy>` of the
-  OrthoXML file (OrthoXML >= 0.5) if `--species_tree` is not given
-- Switched to `Bio.Phylo` from `ete3`
-- Added support for numpy 2
-- Python>=3.10 is now required (support for Python 3.8 and 3.9 is dropped)
-
-### Fixed
-
-- Fixed #52: `mkdb` stops with an error if taxon names below the root taxon are not
-  unique or a taxon has no name (#52).
-- Fixed a bug leading to `mkdb` running out of memory on HOGs 
-  with a duplication nested directly in another duplication, 
-  e.g. FastOMA output. Sometimes an intermediate HOG such as `HOG:1.1a` 
-  is missing for `HOG:1.1a.1a`, which led to an infinite loop.
-- `mkdb --orthoxml` adds the taxonomic levels that a HOG spans implicitly, as
-  pyoma does for the OMA browser. A subHOG now starts at the level of the
-  duplication that created it, and nested duplications get their intermediate
-  HOG, so FastOMA output gives the same database as the OMA browser build
-- `mkdb --orthoxml` stores the NCBI taxon ids of the OrthoXML species
-- Fixed a bug in `mkdb --reduced_alphabet` building a wrong k-mer table.
-- The species tree reader handles double-quoted taxon names, as in the OMA
-  browser `speciestree.nwk`; it failed on the All.May2026 tree.
-- `mkdb --orthoxml` assigned genes to the wrong species when the gene ids of a
-  species are not one contiguous range in the order of the species.
-- With `--reduced_alphabet`, `search` sanitised the queries with the reduced
-  alphabet, which turned S, T, N, Q, Y, V, R, M and lower-case letters into X.
-- `search` no longer counts k-mers that contain X towards the query's number
-  of k-mers.
-- `search -n` larger than 1 filled the unused family ranks with memory read
-  past the end of an array (the rows were filtered out of the output).
-- `mkdb` from the OMA browser fills the protein table in batches (one append
-  per protein took about an hour for LUCA).
-
-
-### Development options
-
-- Added `mkdb --seq_max_df` / `--ss_max_df`: k-mers
-  found in more families than this are ignored.
-- Added `mkdb --seq_min_distinct` / `--ss_min_distinct`
-  k-mers with fewer distinct letters are ignored at search. 
-- Added `search --seq_kmer_df_exponent` / `--ss_kmer_df_exponent`:
-  development option to rescale the binomial hit probabilities. 
-- `search --family_selection choose_scored`: the candidates with a
-  positive score are ranked by normcount and only the top family is tested.
-- `mkdb --exclude_families` leaves the given root HOGs (ids of
-  `OmaServer.h5`) out of a browser build.
 
 ## Version 2.1.2
 

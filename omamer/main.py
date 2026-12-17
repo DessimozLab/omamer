@@ -176,14 +176,10 @@ def main():
         "--seq_mask",
         choices=("tantan+seg", "tantan", "seg", "none"),  # query_mask.SEQ_MASKS
         default="none",
-        help="Masking of the amino-acid sequences before their k-mers are "
-        "indexed: 'tantan' masks tandem repeats (tantan, protein defaults), "
-        "'seg' masks low-complexity regions (12-residue windows with Shannon "
-        "entropy <= 2.2 bits, extended over adjacent windows <= 2.5 bits), "
-        "'tantan+seg' applies both, in this order. k-mers with masked "
-        "residues are left out of the index and of the family and HOG "
-        "probabilities. The masking is recorded in the database, and the "
-        "search masks the queries the same way. 3Di sequences are not masked.",
+        help="Masking of the amino-acid sequences before indexing: "
+        "'tantan' masks tandem repeats, "
+        "'seg' masks low-complexity regions, "
+        "'tantan+seg' applies both. 3Di sequences are not masked",
     )
     mkdb_parser.add_argument(
         "--oma_path",
@@ -248,23 +244,24 @@ def main():
         "--search_mode",
         choices=("auto", "seq", "ss", "sqs", "sum", "hybrid"),
         default="auto",
-        help="Query strategy: 'seq' the sequence, 'ss' the 3Di, 'sqs' the "
-        "sequence, then the 3Di alone for the queries without a significant "
-        "family, 'sum' the sum of the sequence and 3Di family scores (each "
-        "modality scores its candidates as with --family_alpha 1, "
-        "--summed_alpha then applies to the sum; subfamilies are placed with "
-        "the sequence when it has the family as a candidate, else with the "
-        "3Di), 'hybrid' the sequence, then the sum for the queries without a "
-        "significant sequence family (their 3Di is searched only then). "
-        "'auto': 'hybrid' when both --query and --structure are given, else "
-        "the one given.",
+        help="Query strategy: "
+             "'seq' searches only the sequence; "
+             "'ss' searches only the 3Di. "
+            "'sqs' attempts 'seq', then 'ss' if not matched. "
+            "'sum' searches both sequence and 3Di, then takes the sum "
+            "of the sequence and 3Di family scores. "
+            "'hybrid' attempts 'seq', then 'sum' if not matched. "
+            "'auto': 'hybrid' when both --query and --structure are given, else "
+            "the one given.",
     )
 
     search_parser.add_argument(
         "--threshold",
         default=0.10,
         type=float,
-        help="Threshold applied on the OMAmer-score that is used to vary the specificity of predicted HOGs. The lower the theshold the more (over-)specific predicted HOGs will be.",
+        help="Threshold applied on the OMAmer-score that is used to "
+             "vary the specificity of predicted HOGs. The lower the "
+             "threshold, the more (over-)specific predicted HOGs will be.",
     )
     search_parser.add_argument(
         "--family_alpha",
@@ -276,9 +273,9 @@ def main():
         "--summed_alpha",
         type=float,
         default=None,
-        help="Significance threshold on the summed sequence + 3Di scores "
-        "(--search_mode sum and the second stage of hybrid). Default: "
-        "--family_alpha.",
+        help="Significance threshold used for the `sum` or `hybrid` mode: "
+             "acts on the summed sequence + 3Di scores. "
+             "Default: --family_alpha.",
     )
     search_parser.add_argument(
         "--ss_weight",
@@ -303,16 +300,10 @@ def main():
             "--{}_kmer_df_exponent".format(modality),
             type=float,
             default=exponent,
-            help="{} k-mers: the null hit probability p_F of a family is "
-            "scaled to p_F * (m / m0) ** b, with b this value, m the mean "
-            "document frequency (number of families) of the query's k-mers and "
-            "m0 the reference (--{}_kmer_df_reference). With --family_selection "
-            "choose_scored, the candidates and their ranking use p_F and only "
-            "the test of the chosen family (and of the further families of -n) "
-            "uses the scaled probability; with filter, every candidate is "
-            "tested with it; in summed scores (--search_mode sum and hybrid), "
-            "every candidate is scored with it. Queries made of common k-mers "
-            "then need more hits to be significant. 0: off.".format(
+            help="{} k-mers: exponent b for scaling the family null hit probability "
+                 "by (m/m0)**b, where m is the query's mean k-mer document frequency "
+                 "and m0 the reference. Positive values penalize queries with common "
+                 "k-mers. 0: disabled.".format(
                 name, modality
             ),
         )
@@ -328,30 +319,30 @@ def main():
         "--seq_mask",
         choices=("tantan+seg", "tantan", "seg", "none"),  # query_mask.SEQ_MASKS
         default=None,
-        help="Masking of the query sequences before their k-mers are counted "
-        "(see mkdb --seq_mask). Default: the masking of the database's "
-        "sequences, which is recorded in the database and which a different "
-        "value may not override; 'none' for a database without this record "
-        "(built before 2.3.0), whose queries alone are then masked. 3Di "
-        "queries are not masked.",
+        help="Query sequence masking before k-mer counting (see mkdb --seq_mask). "
+             "Must match the database masking if recorded; otherwise defaults to "
+             "'none' (databases built before 2.3.0). Does not apply to 3Di queries.",
     )
     search_parser.add_argument(
         "-fo",
         "--family_only",
         action="store_true",
-        help="Set to only place at family level. Note: subfamily_medianseqlen in results is for the family level.",
+        help="Set to only place at family level. Note: subfamily_medianseqlen "
+             "in results is for the family level.",
     )
     search_parser.add_argument(
         "-n",
         "--top_n_fams",
         default=1,
         type=int,
-        help="Number of top level families to place into. By default, placed into only in the best scoring family.",
+        help="Number of top level families to place into. By default, placed into "
+             "only in the best scoring family.",
     )
 
     search_parser.add_argument(
         "--reference_taxon",
-        help="The placement is stopped when reaching the reference taxon (must exist in the OMA database).",
+        help="The placement is stopped when reaching the reference taxon (must "
+             "exist in the OMA database).",
     )
 
     search_parser.add_argument(

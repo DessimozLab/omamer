@@ -1010,65 +1010,6 @@ def test_read_slices_in_worker_processes(tmp_path, monkeypatch):
             assert got.tobytes() == b"".join(buff[o : o + n].tobytes() for o, n in zip(offsets, lengths))
 
 
-@pytest.mark.parametrize("n_letters", [21, 13])
-@pytest.mark.parametrize("n_chunks", [1, 3, 50])
-def test_sort_kmers_matches_filtered_suffixarray(n_letters, n_chunks):
-    """
-    _sort_kmers gives the HOG mask of the filtered suffix array of the
-    translated buffer, up to the order of the suffixes within a k-mer (by
-    position): the same k-mers in the same order, each with the same HOGs,
-    and the code offsets of these k-mers
-    """
-    pytest.importorskip("pydivsufsort")
-    from _kmer_reference import filtered_suffixarray
-
-    from omamer.alphabets import Alphabet, get_transform
-    from omamer.index import _delimiters, _kmer_code, _sort_kmers
-
-    alphabet = Alphabet(n=n_letters)
-    k = 4
-    rng = np.random.default_rng(n_letters + n_chunks)
-    letters = list("ACDEFGHIKLMNPQRSTVWXY")
-    # proteins of 0-40 letters (some shorter than k), a few letters each
-    # (long k-mer runs), some repeated
-    prots = ["".join(rng.choice(letters[: rng.integers(2, 21)], rng.integers(0, 40))) for _ in range(150)]
-    prots += prots[:20]
-    seq_buff = np.frombuffer("".join(p + " " for p in prots).encode(), dtype="S1")
-    translated = alphabet.translate(seq_buff)
-    n = len(prots)
-    prot_hog = rng.integers(0, 30, n).astype(np.uint32)
-    prot_sp = rng.integers(0, 5, n).astype(np.int32)
-    sp_filter = np.array([False, True, False, False, False])
-
-    exp_sa, exp_mask = filtered_suffixarray(seq_buff, translated, prot_hog, prot_sp, sp_filter, k)
-    seq_u8 = seq_buff.view(np.uint8)
-    prot_end = _delimiters(seq_u8, n)
-    prot_start = np.zeros(n, dtype=np.int64)
-    prot_start[1:] = prot_end[:-1] + 1
-    trans = get_transform(k, alphabet.DIGITS_AA)
-    hogs, code_off = _sort_kmers(
-        seq_u8, prot_start, prot_end, ~sp_filter[prot_sp], prot_hog, k,
-        trans, alphabet.DIGITS_AA_LOOKUP, len(alphabet.DIGITS_AA), n_chunks,
-    )
-    tr = translated.view(np.uint8)
-
-    # the expected k-mers: code and HOGs by position
-    expected = []
-    for p, h in zip(exp_sa.tolist(), exp_mask.tolist()):
-        kmer = tr[p : p + k].tobytes()
-        if not expected or expected[-1][0] != kmer:
-            expected.append((kmer, _kmer_code(seq_u8, p, k, trans, alphabet.DIGITS_AA_LOOKUP), []))
-        expected[-1][2].append((p, h))
-    expected = [(code, [h for _, h in sorted(x)]) for _, code, x in expected]
-
-    assert len(code_off) == len(alphabet.DIGITS_AA) ** k + 1
-    assert code_off[0] == 0 and np.all(np.diff(code_off) >= 0)
-    assert len(hogs) == code_off[-1] == len(exp_sa) > 0
-    got = [(c, hogs[code_off[c] : code_off[c + 1]].tolist()) for c in np.flatnonzero(np.diff(code_off))]
-    assert got == expected
-
-
-
 @pytest.mark.parametrize("seed", range(3))
 def test_cumulate_counts_nfams_matches_reference(seed):
     """

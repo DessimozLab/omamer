@@ -174,8 +174,8 @@ def main():
         )
     mkdb_parser.add_argument(
         "--seq_mask",
-        choices=("tantan+seg", "tantan", "seg", "none"),  # query_mask.SEQ_MASKS
-        default="none",
+        choices=("tantan+seg", "tantan", "seg", "none"),
+        default="tantan+seg",
         help="Masking of the amino-acid sequences before indexing: "
         "'tantan' masks tandem repeats, "
         "'seg' masks low-complexity regions, "
